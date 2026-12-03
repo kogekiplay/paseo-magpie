@@ -51,6 +51,13 @@ test("a matching trace's omitted zero stays distinct from unavailable telemetry"
   assert.equal(matchTraffic(trace([null, { ...row, id: 1 }, row]), session, route).bytes, 12);
 });
 
+test("conflicting counters from equally matching trace rows leave bytes unavailable", () => {
+  assert.equal(matchTraffic(trace([row, { ...row, bytes: 13 }]), session, route), route);
+  assert.equal(matchTraffic(trace([row, { ...row, bytes: undefined }]), session, route), route);
+  assert.equal(matchTraffic(trace([row, { ...row }]), session, route).bytes, 12);
+  assert.equal(matchTraffic(trace([row, { ...row, bytes: 13, model: "another-model" }]), session, route).bytes, 12);
+});
+
 test("fallback seat providers use order, then left, then the route's provider", () => {
   assert.equal(matchTraffic(trace([{ ...row, order: [], left: row.order }]), session, route).bytes, 12);
   assert.equal(matchTraffic(trace([{ ...row, order: [] }]), session, route).bytes, 12);
@@ -83,6 +90,27 @@ test("uses the configured key and proxy prefix, blocks redirects, and cools down
   assert.equal(calls, 2);
 });
 
+test("retries transient trace failures earlier than permission failures and missing endpoints", async () => {
+  for (const status of [401, 403, 404, 503, undefined]) {
+    let now = 0;
+    let calls = 0;
+    const read = createTrafficReader(async () => {
+      if (++calls > 1) return Response.json(trace());
+      if (status === undefined) throw new Error("connection failed");
+      return new Response(null, { status });
+    }, () => now);
+    const signal = new AbortController().signal;
+    const cooldown = status === 401 || status === 403 || status === 404 ? 30_000 : 2_500;
+    assert.equal(await read(config, session, route, signal), route);
+    now = cooldown - 1;
+    assert.equal(await read(config, session, route, signal), route);
+    now++;
+    assert.equal((await read(config, session, route, signal)).bytes, 12);
+    assert.equal(calls, 2);
+    read.clear();
+  }
+});
+
 test("session route byte telemetry takes precedence and does not need the local trace", async () => {
   let calls = 0;
   const read = createTrafficReader(async () => { calls++; return Response.json(trace()); });
@@ -102,6 +130,34 @@ test("a cancelled trace request aborts and never replaces the known route", asyn
   assert.equal(cancelled, true);
 });
 
+test("concurrent watchers share the same trace and retain independent cancellation", async () => {
+  const first = new AbortController();
+  const second = new AbortController();
+  let now = 0;
+  let calls = 0;
+  let requestSignal: AbortSignal | null | undefined;
+  let respond!: (response: Response) => void;
+  const read = createTrafficReader(async (_url, init) => {
+    requestSignal = init?.signal;
+    calls++;
+    if (calls > 1) return Response.json(trace([{ ...row, bytes: 24 }]));
+    return new Promise<Response>((resolve) => { respond = resolve; });
+  }, () => now);
+  const a = read(config, session, route, first.signal);
+  const b = read(config, session, route, second.signal);
+  first.abort();
+  assert.equal(await a, route);
+  assert.equal(requestSignal?.aborted, false);
+  respond(Response.json(trace()));
+  assert.equal((await b).bytes, row.bytes);
+  assert.equal((await read(config, session, route, second.signal)).bytes, row.bytes);
+  assert.equal(calls, 1);
+  now += 401;
+  assert.equal((await read(config, session, route, second.signal)).bytes, 24);
+  assert.equal(calls, 2);
+  read.clear();
+});
+
 test("late trace replies are discarded if the agent changes its native session", async () => {
   let current = agent;
   const read = createRouteReader({
@@ -119,23 +175,32 @@ test("late trace replies are discarded if the agent changes its native session",
   assert.equal(result.state.state, "connecting");
 });
 
-test("live trace counters are republished even when the session route body stays unchanged", async () => {
+test("the default timeout keeps trace bytes live and restores long polling after completion", async () => {
   const controller = new AbortController();
-  let bytes = 12;
+  let now = 0;
+  const counters = [12, 2048, 3145728];
+  const queries: [string | null, string | null][] = [];
+  const intervals: number[] = [];
+  const request: typeof fetch = async (url) => {
+    const target = new URL(String(url));
+    const done = now >= 1_000;
+    if (target.pathname.endsWith("/trace")) {
+      return Response.json(trace([{ ...row, done, bytes: counters[Math.min(2, now / 500)] }]));
+    }
+    queries.push([target.searchParams.get("after"), target.searchParams.get("wait")]);
+    if (queries.length === 4) controller.abort();
+    return Response.json({ session, seq: done ? 2 : 1, route: { ...route, done } });
+  };
   const states: RouteState[] = [];
   const watch = createRouteWatcher({
-    resolve: async () => agent, config: async () => config,
-    request: async (url) => String(url).includes("/trace")
-      ? Response.json(trace([{ ...row, bytes }])) : Response.json({ session, seq: 1, route }),
-    pause: async () => { bytes = bytes === 12 ? 2048 : 3145728; },
+    resolve: async () => agent, config: async () => ({ ...config, timeoutMs: 15_000 }),
+    request, traffic: createTrafficReader(request, () => now),
+    pause: async (interval) => { intervals.push(interval); now += interval; },
   });
-  await watch(input, {
-    signal: controller.signal, push: async (state) => {
-      states.push(state);
-      if (states.length === 3) controller.abort();
-    },
-  });
-  assert.deepEqual(states.map((state) => state.route?.bytes), [12, 2048, 3145728]);
+  await watch(input, { signal: controller.signal, push: async (state) => { states.push(state); } });
+  assert.deepEqual(queries, [[null, null], [null, null], [null, null], ["2", "2"]]);
+  assert.deepEqual(intervals, [500, 500, 1_000]);
+  assert.deepEqual(states.map((state) => state.route?.bytes), counters);
   assert.ok(states.every((state) => state.route?.model === "vendor/actual"));
 });
 

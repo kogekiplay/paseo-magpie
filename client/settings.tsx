@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { TextInput as NativeTextInput } from "react-native";
 import { defineTranslations, useRpc, useTranslation, type PluginClientContext, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { ExternalLink, SettingsAction, SettingsCard, SettingsRow, SettingsSection, TextInput } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, SettingsAction, SettingsCard, SettingsRow, SettingsSection, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { defaultGatewayUrl, gatewayKey, gatewayUrlSetting, readGatewaySettings, saveGatewaySettings, type GatewayStatus } from "../shared/gateway-settings.ts";
 
 const messages = defineTranslations({
@@ -10,6 +11,8 @@ const messages = defineTranslations({
       address: "Gateway address",
       addressHint: "Use an HTTP or HTTPS address reachable from the Paseo host. Leave blank to use the host configuration or the local default.",
       key: "Gateway API key",
+      savedKey: "Saved key",
+      savedKeyHint: "Remove the key stored in Paseo settings for this host.",
       keyPlaceholder: "Enter API key",
       replaceKey: "Enter a new API key",
       keyNone: "Leave blank if this gateway allows access without a key.",
@@ -20,7 +23,7 @@ const messages = defineTranslations({
       keyCleared: "Saving will remove the key saved here.",
       clearKey: "Remove saved key",
       undoClear: "Undo removal",
-      invalidKey: "Enter a key without spaces or line breaks.",
+      invalidKey: "Enter printable ASCII characters without spaces or line breaks.",
       configuredByEnv: "PASEO_MAGPIE_URL on the daemon sets the active address.",
       loading: "Reading host settings…",
       readError: "Could not read the gateway settings.",
@@ -28,7 +31,8 @@ const messages = defineTranslations({
       invalidUrl: "Enter an HTTP or HTTPS URL without credentials, a query, or a fragment.",
       apply: "Apply gateway settings",
       save: "Save",
-      saved: "Saved. Refresh open usage views to load the new gateway.",
+      saving: "Saving…",
+      saved: "Saved. Open usage views will refresh automatically.",
       failed: "Could not save the gateway settings. Try again.",
       changed: "Another client changed these settings. Load the current value before editing again.",
       loadCurrent: "Load current value",
@@ -43,6 +47,8 @@ const messages = defineTranslations({
       address: "网关地址",
       addressHint: "填写 Paseo 主机可访问的 HTTP 或 HTTPS 地址。留空使用主机配置，未配置时连接本机网关。",
       key: "网关密钥",
+      savedKey: "已保存的密钥",
+      savedKeyHint: "清除在此 Paseo 设置中保存的密钥。",
       keyPlaceholder: "输入网关密钥",
       replaceKey: "输入新密钥",
       keyNone: "网关允许免密访问时可留空。",
@@ -53,7 +59,7 @@ const messages = defineTranslations({
       keyCleared: "保存后会清除在此录入的密钥。",
       clearKey: "清除已保存的密钥",
       undoClear: "撤销清除",
-      invalidKey: "密钥不能含空格或换行。",
+      invalidKey: "密钥须为可见 ASCII 字符，且不能含空格或换行。",
       configuredByEnv: "当前地址由守护进程的 PASEO_MAGPIE_URL 指定。",
       loading: "正在读取主机设置…",
       readError: "无法读取网关设置。",
@@ -61,7 +67,8 @@ const messages = defineTranslations({
       invalidUrl: "请填写 HTTP 或 HTTPS 地址，地址中不可包含凭据、查询参数或片段。",
       apply: "应用网关设置",
       save: "保存",
-      saved: "已保存。刷新已打开的用量页即可读取新网关。",
+      saving: "保存中…",
+      saved: "已保存，已打开的用量页将自动刷新。",
       failed: "无法保存网关设置，请重试。",
       changed: "其他客户端已修改设置。请先载入当前值，再重新编辑。",
       loadCurrent: "载入当前值",
@@ -78,14 +85,18 @@ const keyHints = { none: "keyNone", saved: "keySaved", host: "keyHost", environm
 
 function GatewaySettings({ theme, layout }: Pick<PluginSurfaceProps, "theme" | "layout">) {
   const { t } = useTranslation(messages);
+  const toast = useToast();
   const read = useRpc(readGatewaySettings);
   const save = useRpc(saveGatewaySettings);
+  const addressRef = useRef<NativeTextInput>(null);
+  const keyRef = useRef<NativeTextInput>(null);
   const [settings, setSettings] = useState<GatewayStatus | "error">();
   const [attempt, setAttempt] = useState(0);
   const [address, setAddress] = useState<string>();
   const [key, setKey] = useState("");
   const [clear, setClear] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [focusedField, setFocusedField] = useState<"address" | "key" | null>(null);
   const [feedback, setFeedback] = useState<"saved" | "failed" | "invalidUrl" | "invalidKey" | "changed" | "keyEnvironment">();
 
   useEffect(() => {
@@ -123,17 +134,28 @@ function GatewaySettings({ theme, layout }: Pick<PluginSurfaceProps, "theme" | "
     const keyHint = clear ? "keyCleared"
       : (addressChanged || settings.keySource === "none") && settings.hasSavedKey ? "keyOtherGateway"
       : addressChanged ? "keyNone" : keyHints[settings.keySource];
-    const inputStyle = {
-      width: layout.compact ? 250 : 320, maxWidth: "100%" as const, minHeight: 36, paddingHorizontal: 10,
+    const hasChanges = addressChanged || Boolean(key.trim()) || clear;
+    const baseInputStyle = {
+      width: layout.compact ? ("100%" as const) : 320, maxWidth: "100%" as const, minHeight: 36, paddingHorizontal: 10,
       color: theme.colors.foreground, backgroundColor: theme.colors.surface1,
-      borderColor: theme.colors.border, borderWidth: 1, borderRadius: 8, fontSize: 14,
+      borderWidth: 1, borderRadius: 8, fontSize: 14,
     };
+    const addressError = feedback === "invalidUrl";
+    const keyError = feedback === "invalidKey" || feedback === "keyEnvironment";
     const apply = async () => {
-      if (saving) return;
+      if (saving || !hasChanges) return;
       const url = gatewayUrlSetting.safeParse(text);
-      if (!url.success) { setFeedback("invalidUrl"); return; }
+      if (!url.success) {
+        setFeedback("invalidUrl");
+        addressRef.current?.focus();
+        return;
+      }
       const secret = key.trim() ? gatewayKey.safeParse(key) : undefined;
-      if (secret && !secret.success) { setFeedback("invalidKey"); return; }
+      if (secret && !secret.success) {
+        setFeedback("invalidKey");
+        keyRef.current?.focus();
+        return;
+      }
       setSaving(true);
       setFeedback(undefined);
       try {
@@ -142,6 +164,7 @@ function GatewaySettings({ theme, layout }: Pick<PluginSurfaceProps, "theme" | "
           setSettings(result.settings);
           resetDraft();
           setFeedback("saved");
+          toast?.show(t("saved"), { variant: "success" });
         } else {
           setFeedback(result.status === "managed" ? "keyEnvironment" : "changed");
         }
@@ -154,30 +177,51 @@ function GatewaySettings({ theme, layout }: Pick<PluginSurfaceProps, "theme" | "
     rows = [
       <SettingsRow key="address" testID="magpie-gateway-url"
         label={t("address")} hint={t(settings.environmentOverride ? "configuredByEnv" : "addressHint")}
-        error={feedback === "invalidUrl" ? t(feedback) : undefined}>
-        <TextInput accessibilityLabel={t("address")} value={text}
+        error={addressError ? t("invalidUrl") : undefined}>
+        <TextInput ref={addressRef} accessibilityLabel={t("address")} value={text}
           editable={!settings.environmentOverride && !saving} placeholder={defaultGatewayUrl}
           placeholderTextColor={theme.colors.foregroundMuted} autoCapitalize="none" autoCorrect={false}
-          keyboardType="url" maxLength={2048} style={inputStyle}
+          keyboardType="url" returnKeyType={keyLocked ? "done" : "next"} maxLength={2048}
+          onFocus={() => setFocusedField("address")}
+          onBlur={() => setFocusedField((current) => current === "address" ? null : current)}
+          onSubmitEditing={() => {
+            if (!keyLocked) keyRef.current?.focus();
+            else void apply();
+          }}
+          style={{
+            ...baseInputStyle,
+            borderColor: addressError ? theme.colors.statusDanger
+              : focusedField === "address" ? theme.colors.accent : theme.colors.border,
+          }}
           onChangeText={(value) => { setAddress(value); setFeedback(undefined); }} />
       </SettingsRow>,
       <SettingsRow key="key" testID="magpie-gateway-key" label={t("key")} hint={t(keyHint)}
-        error={feedback === "invalidKey" || feedback === "keyEnvironment" ? t(feedback) : undefined}>
-        <TextInput accessibilityLabel={t("key")} value={key} secureTextEntry autoComplete="off"
+        error={keyError ? t(feedback) : undefined}>
+        <TextInput ref={keyRef} accessibilityLabel={t("key")} value={key} secureTextEntry autoComplete="off"
           editable={!keyLocked && !saving} placeholder={t(settings.keySource === "saved" && !addressChanged ? "replaceKey" : "keyPlaceholder")}
           placeholderTextColor={theme.colors.foregroundMuted} autoCapitalize="none" autoCorrect={false}
-          maxLength={4096} style={inputStyle} onChangeText={(value) => { setKey(value); setClear(false); setFeedback(undefined); }} />
+          returnKeyType="done" maxLength={4096}
+          onFocus={() => setFocusedField("key")}
+          onBlur={() => setFocusedField((current) => current === "key" ? null : current)}
+          onSubmitEditing={() => { void apply(); }}
+          style={{
+            ...baseInputStyle,
+            borderColor: keyError ? theme.colors.statusDanger
+              : focusedField === "key" ? theme.colors.accent : theme.colors.border,
+          }}
+          onChangeText={(value) => { setKey(value); setClear(false); setFeedback(undefined); }} />
       </SettingsRow>,
       settings.hasSavedKey && !key.trim() ? (
-        <SettingsAction key="clear" testID="magpie-gateway-clear" label={t("key")} actionLabel={t(clear ? "undoClear" : "clearKey")}
+        <SettingsAction key="clear" testID="magpie-gateway-clear" label={t("savedKey")} hint={t("savedKeyHint")}
+          actionLabel={t(clear ? "undoClear" : "clearKey")}
           disabled={saving} onPress={() => { setClear(!clear); setFeedback(undefined); }} />
       ) : null,
       feedback === "changed" ? (
         <SettingsAction key="action" label={t("apply")} hint={t("changed")} actionLabel={t("loadCurrent")} onPress={reload} />
       ) : (
         <SettingsAction key="action" testID="magpie-gateway-save" label={t("apply")} hint={feedback === "saved" ? t(feedback) : undefined}
-          error={feedback === "failed" ? t(feedback) : undefined} actionLabel={t("save")}
-          disabled={saving || !(addressChanged || key.trim() || clear)} onPress={() => { void apply(); }} />
+          error={feedback === "failed" ? t(feedback) : undefined} actionLabel={t(saving ? "saving" : "save")}
+          disabled={saving || !hasChanges} onPress={() => { void apply(); }} />
       ),
     ];
   }

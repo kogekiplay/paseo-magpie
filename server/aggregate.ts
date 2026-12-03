@@ -7,6 +7,7 @@ import {
   type UsageWindow,
 } from "@getpaseo/plugin/server/usage";
 import { accountKey, formatTimestamp, quotaReport, type MagpieQuota, type Span } from "./quota.ts";
+import { safeDisplayText } from "./redact.ts";
 
 export interface QuotaGroup {
   key: string;
@@ -49,14 +50,21 @@ interface Bucket {
 function kindOf(span: Span): Kind | undefined {
   if (span.text) return undefined;
   if (span.unlimited) return "unlimited";
-  if (span.limit != null && span.limit > 0) return "count";
   if (span.balance != null) return "balance";
+  if (span.limit != null && span.limit > 0) return "count";
   if (span.used != null || span.remaining != null) return "percent";
   return undefined;
 }
 
 function usedOf(span: Span): number {
   return Math.max(0, Math.min(100, span.used ?? (100 - span.remaining!)));
+}
+
+function countUsed(span: Span): number {
+  if (span.heldBy) return span.limit!;
+  if (span.amount != null && span.amount > 0) return span.amount;
+  const percent = span.used ?? (span.remaining != null ? 100 - span.remaining : 0);
+  return span.limit! * (Math.max(0, Math.min(100, percent)) / 100);
 }
 
 function windowName(span: Span, plan: string): string {
@@ -72,10 +80,20 @@ function windowName(span: Span, plan: string): string {
 }
 
 export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageReport {
+  return aggregateQuota(group, now).report;
+}
+
+export function aggregateQuota(group: QuotaGroup, now: number, secret?: string): {
+  report: UsageReport;
+  summarized: Map<MagpieQuota, Set<Span>>;
+  expires: number;
+} {
   // Percentage shares have equal weight only within one plan. Counted allowances use their
   // actual capacities instead. Text rows and unknown/failed readings have nothing to sum.
   const readable = group.members.filter((q) => !q.error && (q.windows.length || q.balance));
   const buckets = new Map<string, Bucket>();
+  const summarized = new Map<MagpieQuota, Set<Span>>();
+  let expires = Infinity;
   for (const quota of readable) {
     const seen = new Set<string>();
     for (const span of quota.windows) {
@@ -93,7 +111,9 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
         bucket = { key, kind, plan, readings: [] };
         buckets.set(key, bucket);
       }
-      if (quota.asOf && span.resetsAt && Date.parse(span.resetsAt) <= now) continue;
+      const reset = span.resetsAt ? Date.parse(span.resetsAt) : NaN;
+      if (reset > now) expires = Math.min(expires, reset);
+      if (quota.asOf && reset <= now) continue;
       bucket.readings.push({ quota, span });
     }
   }
@@ -102,6 +122,14 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
   const balances: UsageBalance[] = [];
   const details: UsageDetail[] = [];
   const contributors = new Set<MagpieQuota>();
+  const plansByPeriod = new Map<string, Set<string>>();
+  for (const { readings, kind, plan } of buckets.values()) {
+    if (kind !== "percent" || readings.length < 2) continue;
+    const period = windowName(readings[0].span, "");
+    const plans = plansByPeriod.get(period) ?? new Set<string>();
+    plans.add(plan);
+    plansByPeriod.set(period, plans);
+  }
   for (const bucket of buckets.values()) {
     const { readings, kind, plan } = bucket;
     if (readings.length < 2) continue;
@@ -109,6 +137,7 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
     // A shared wallet is not an independent second balance.
     if (kind === "balance" && readings.some(({ quota }) => quota.sharedBalance)) continue;
     const first = readings[0].span;
+    const period = windowName(first, "");
     const combined: Span = {
       ...first,
       name: windowName(first, plan),
@@ -127,8 +156,7 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
       combined.used = Math.round(total / readings.length * 10) / 10;
     } else if (kind === "count") {
       combined.limit = readings.reduce((sum, { span }) => sum + span.limit!, 0);
-      combined.amount = readings.reduce((sum, { span }) =>
-        sum + (span.heldBy ? span.limit! : Math.max(0, span.amount || 0)), 0);
+      combined.amount = readings.reduce((sum, { span }) => sum + countUsed(span), 0);
       combined.used = 100 * combined.amount / combined.limit;
     } else if (kind === "balance") {
       combined.balance = readings.reduce((sum, { span }) => sum + span.balance!, 0);
@@ -141,25 +169,32 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
       name: group.name,
       kind: group.members[0].kind,
       windows: [combined],
-    });
+    }, { secret });
     if (mapped.status !== "available") continue;
     const id = `aggregate-${hashAccountKey(bucket.key).slice(0, 24)}`;
     windows.push(...mapped.windows.map((window) => ({
       ...window,
       id,
-      label: windowName(first, ""),
-      shortLabel: windowName(first, ""),
+      label: safeDisplayText((plansByPeriod.get(period)?.size ?? 0) > 1 ? windowName(first, plan) : period, secret, 160) || "额度",
+      shortLabel: safeDisplayText(period, secret, 160) || "额度",
       summary: true,
     })));
     balances.push(...(mapped.balances || []).map((balance) => ({ ...balance, id: `${id}-balance` })));
     details.push(...(mapped.details || []).map((detail) => ({ ...detail, id: `${id}-${detail.id}` })));
-    for (const { quota } of readings) contributors.add(quota);
+    for (const { quota, span } of readings) {
+      contributors.add(quota);
+      if (mapped.windows.length) {
+        const windows = summarized.get(quota);
+        if (windows) windows.add(span);
+        else summarized.set(quota, new Set([span]));
+      }
+    }
   }
   if (!contributors.size) {
-    return unavailable({
+    return { expires, summarized, report: unavailable({
       kind: "no_quota",
       detail: "当前没有至少两个账号可合并的同类额度窗口，请查看各账号明细。",
-    });
+    }) };
   }
   const unread = group.members.length - readable.length;
   if (unread) details.push({
@@ -171,10 +206,13 @@ export function aggregateReport(group: QuotaGroup, now = Date.now()): UsageRepor
     id: "read-at", label: "读取时间", value: formatTimestamp(new Date(Math.min(...readTimes)).toISOString())!,
   });
   return {
-    status: "available",
-    planLabel: `${group.members.length} 个账号`,
-    windows,
-    ...(balances.length ? { balances } : {}),
-    details,
+    expires, summarized,
+    report: {
+      status: "available",
+      planLabel: `${group.members.length} 个账号`,
+      windows,
+      ...(balances.length ? { balances } : {}),
+      details,
+    },
   };
 }

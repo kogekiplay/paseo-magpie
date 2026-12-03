@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   hashAccountKey,
   unavailable,
@@ -7,9 +6,13 @@ import {
   type UsageSourceRegistration,
 } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
-import { readConfig, type MagpieConfig } from "./config.ts";
+import { gatewayVersion, MagpieConfigError, readConfig, type MagpieConfig } from "./config.ts";
 import { accountKey, accountLabel, quotaReport, responseSchema, type MagpieQuota } from "./quota.ts";
-import { aggregateReport, groupKey, quotaGroups } from "./aggregate.ts";
+import { aggregateQuota, quotaGroups, type QuotaGroup } from "./aggregate.ts";
+import { abortable, combineSignals, readBoundedJson, throwIfAborted } from "./budget.ts";
+import { safeDisplayText } from "./redact.ts";
+
+export { redact } from "./redact.ts";
 
 const inputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("account"), key: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
@@ -18,83 +21,125 @@ const inputSchema = z.discriminatedUnion("kind", [
 ]);
 
 interface Snapshot {
-  config: MagpieConfig;
-  quotas: MagpieQuota[];
+  secret?: string;
+  accountsByKey: Map<string, MagpieQuota>;
+  groupsByKey: Map<string, QuotaGroup>;
+  groupByAccount: Map<MagpieQuota, QuotaGroup>;
+  aggregates: Map<string, ReturnType<typeof aggregateQuota>>;
 }
 
 interface Dependencies {
   config?: () => Promise<MagpieConfig>;
   request?: typeof fetch;
   now?: () => number;
+  currentGeneration?: () => number;
+  lifetime?: AbortSignal;
+  configSignal?: () => AbortSignal;
 }
 
-export function redact(message: string, secret?: string): string {
-  const safe = secret ? message.split(secret).join("[已隐藏]") : message;
-  return safe.replace(/Bearer\s+\S+/gi, "Bearer [已隐藏]")
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, "[已隐藏]").slice(0, 1_000);
-}
+class UsageError extends Error {}
 
 export function createMagpieUsageSource(deps: Dependencies = {}): UsageSourceRegistration {
   const loadConfig = deps.config ?? readConfig;
   const request = deps.request ?? fetch;
   const now = deps.now ?? Date.now;
   // One batch serves discovery and concurrent account fetches. Paseo owns the long-lived cache.
-  let cached: { fingerprint: string; at: number; value: Snapshot } | undefined;
-  let flight: { fingerprint: string; promise: Promise<Snapshot> } | undefined;
+  const lifetime = deps.lifetime ?? new AbortController().signal;
+  let cached: { version: ReturnType<typeof gatewayVersion>; at: number; value: Snapshot } | undefined;
+  let flight: { version: ReturnType<typeof gatewayVersion>; controller: AbortController; promise: Promise<Snapshot> } | undefined;
+
+  function aggregate(value: Snapshot, group: QuotaGroup) {
+    const time = now();
+    const existing = value.aggregates.get(group.key);
+    if (existing && existing.expires > time) return existing;
+    const fresh = aggregateQuota(group, time, value.secret);
+    value.aggregates.set(group.key, fresh);
+    return fresh;
+  }
 
   async function snapshot(): Promise<Snapshot> {
-    const config = await loadConfig();
-    const fingerprint = createHash("sha256").update(JSON.stringify(config)).digest("hex");
-    if (cached?.fingerprint === fingerprint && now() - cached.at < 1_000) return cached.value;
-    if (flight?.fingerprint === fingerprint) return flight.promise;
+    throwIfAborted(lifetime);
+    const config = await abortable(loadConfig(), lifetime);
+    const gatewaySignal = deps.configSignal?.();
+    const checkCurrent = () => {
+      throwIfAborted(lifetime);
+      if (gatewaySignal?.aborted || (config.generation !== undefined && deps.currentGeneration
+        && config.generation !== deps.currentGeneration())) {
+        throw new UsageError("Magpie 网关设置已变化，请刷新额度列表。");
+      }
+    };
+    checkCurrent();
+    const version = gatewayVersion(config);
+    if (cached?.version !== version) cached = undefined;
+    if (flight?.version !== version) flight?.controller.abort();
+    if (cached && now() - cached.at < 1_000) return cached.value;
+    if (flight?.version === version) {
+      const value = await flight.promise;
+      checkCurrent();
+      return value;
+    }
+    const controller = new AbortController();
+    const signal = combineSignals([controller.signal, lifetime, ...(gatewaySignal ? [gatewaySignal] : [])]);
     const promise = (async () => {
-      let response: Response;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+      const timeout = new AbortController();
+      const requestSignal = combineSignals([signal, timeout.signal]);
+      const timer = setTimeout(() => timeout.abort(), config.timeoutMs);
       try {
-        response = await request(new URL("v1/magpie/quotas", config.url), {
+        const response = await abortable(request(new URL("v1/magpie/quotas", config.url), {
           method: "GET",
           headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
-          signal: controller.signal,
+          signal: requestSignal,
           redirect: "error",
-        });
+        }), requestSignal);
         if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
           const remedy = [401, 403].includes(response.status) ? "，请检查网关密钥与访问权限" : "";
-          throw new Error(`Magpie 额度读取失败（HTTP ${response.status}）${remedy}。`);
+          throw new UsageError(`Magpie 额度读取失败（HTTP ${response.status}）${remedy}。`);
         }
         let body: unknown;
         try {
-          body = await response.json();
+          body = await readBoundedJson(response, 4 * 1024 * 1024, requestSignal);
         } catch {
-          throw new Error("Magpie 返回了无效的额度数据，请检查网关地址与版本。");
+          throw new UsageError("Magpie 返回了无效的额度数据，请检查网关地址与版本。");
         }
         const parsed = responseSchema.safeParse(body);
-        if (!parsed.success) throw new Error("Magpie 额度数据格式不兼容，请检查 Magpie 版本。");
-        const value = {
-          config,
-          quotas: parsed.data.data.map((quota) => ({
-            ...quota,
-            error: quota.error ? redact(quota.error, config.apiKey) : undefined,
-          })),
+        if (!parsed.success) throw new UsageError("Magpie 额度数据格式不兼容，请检查 Magpie 版本。");
+        const accountsByKey = new Map(parsed.data.data.map((quota) => [
+          accountKey(config.url, quota), quota,
+        ]));
+        const groups = quotaGroups(config.url, [...accountsByKey.values()]);
+        const groupsByKey = new Map(groups.map((group) => [group.key, group]));
+        const groupByAccount = new Map<MagpieQuota, QuotaGroup>();
+        for (const group of groups) {
+          for (const quota of group.members) groupByAccount.set(quota, group);
+        }
+        const value: Snapshot = {
+          secret: config.apiKey, accountsByKey, groupsByKey, groupByAccount, aggregates: new Map(),
         };
-        cached = { fingerprint, at: now(), value };
+        checkCurrent();
+        throwIfAborted(signal);
+        cached = { version, at: now(), value };
         return value;
       } catch (error) {
-        if (controller.signal.aborted) {
-          throw new Error("读取 Magpie 额度超时，请稍后刷新。");
+        checkCurrent();
+        throwIfAborted(signal);
+        if (timeout.signal.aborted) {
+          throw new UsageError("读取 Magpie 额度超时，请稍后刷新。");
         }
         // Never forward fetch errors, response bodies, URLs or authorization headers.
         if (error instanceof TypeError) {
-          throw new Error("无法连接 Magpie，请确认网关已启动且地址正确。");
+          throw new UsageError("无法连接 Magpie，请确认网关已启动且地址正确。");
         }
         throw error;
       } finally {
         clearTimeout(timer);
       }
     })();
-    flight = { fingerprint, promise };
+    flight = { version, controller, promise };
     try {
-      return await promise;
+      const value = await promise;
+      checkCurrent();
+      return value;
     } finally {
       if (flight?.promise === promise) flight = undefined;
     }
@@ -103,31 +148,31 @@ export function createMagpieUsageSource(deps: Dependencies = {}): UsageSourceReg
   async function report(input: unknown): Promise<UsageReport> {
     const selected = inputSchema.parse(input);
     try {
-      const { config, quotas } = await snapshot();
+      const value = await snapshot();
       if (selected.kind === "gateway") {
         return unavailable({
           kind: "no_quota",
-          detail: quotas.length
+          detail: value.accountsByKey.size
             ? "Magpie 已连接，请刷新额度列表以发现账号。"
             : "Magpie 暂无额度账号，请先在 Magpie 中添加账号或配置余额。",
         });
       }
-      const groups = quotaGroups(config.url, quotas);
       if (selected.kind === "aggregate") {
-        const group = groups.find((item) => item.key === selected.key);
-        return group ? aggregateReport(group, now()) : unavailable({
+        const group = value.groupsByKey.get(selected.key);
+        return group ? aggregate(value, group).report : unavailable({
           kind: "no_quota", detail: "当前网关已没有这组多账号额度，请刷新额度列表。",
         });
       }
-      const quota = quotas.find((item) => accountKey(config.url, item) === selected.key);
+      const quota = value.accountsByKey.get(selected.key);
       if (!quota) {
         return unavailable({ kind: "no_quota", detail: "此账号已不在当前 Magpie 网关中，请刷新额度列表。" });
       }
-      const group = groups.find((item) => item.key === groupKey(config.url, quota));
-      const hasAggregate = group && aggregateReport(group, now()).status === "available";
-      return quotaReport(quota, { summary: !hasAggregate });
+      const group = value.groupByAccount.get(quota);
+      const summarized = group && aggregate(value, group).summarized.get(quota);
+      return quotaReport(quota, { secret: value.secret, summary: summarized ? (span) => !summarized.has(span) : true });
     } catch (error) {
-      return { status: "error", error: error instanceof Error ? error.message : "Magpie 额度读取失败。" };
+      return { status: "error", error: error instanceof UsageError || error instanceof MagpieConfigError
+        ? error.message : "Magpie 额度读取失败，请检查网关配置。" };
     }
   }
 
@@ -141,21 +186,20 @@ export function createMagpieUsageSource(deps: Dependencies = {}): UsageSourceReg
       // those accounts into an agent's popover, whose scope represents exactly one login.
       if (scope.kind !== "global") return [];
       try {
-        const { config, quotas } = await snapshot();
+        const { accountsByKey, groupsByKey, secret } = await snapshot();
         const accounts = new Map<string, UsageAccount>();
-        for (const group of quotaGroups(config.url, quotas)) {
+        for (const group of groupsByKey.values()) {
           accounts.set(group.key, {
             key: group.key,
-            label: group.name,
+            label: safeDisplayText(group.name, secret, 160) || "Magpie",
             harness: "Magpie",
             input: { kind: "aggregate", key: group.key },
           });
         }
-        for (const quota of quotas) {
-          const key = accountKey(config.url, quota);
+        for (const [key, quota] of accountsByKey) {
           accounts.set(key, {
             key,
-            label: accountLabel(quota),
+            label: accountLabel(quota, secret),
             harness: "Magpie",
             input: { kind: "account", key },
           });

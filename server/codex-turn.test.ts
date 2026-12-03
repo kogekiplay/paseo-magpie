@@ -40,3 +40,23 @@ test("reads the matching Codex session on an adjacent local date and checks its 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("keeps a complete first line of the 4 MiB tail and handles JSONL across chunks", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-magpie-codex-turn-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "sessions", "2024", "01", "01");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, `rollout-2024-01-01T00-00-00-${session}.jsonl`);
+  const initial = `${event("session_meta", { id: session })}\n`;
+  const messageId = "msg_测试";
+  const turnRows = `${task("task_started")}\n${event("response_item", {
+    type: "message", role: "assistant", phase: "final_answer", text: "测".repeat(30_000), id: messageId,
+  })}\n${task("task_complete")}\n`;
+  const fillBytes = 4 * 1024 * 1024 - Buffer.byteLength(turnRows);
+  const padding = `${" ".repeat(4_095)}\n`;
+  const tail = turnRows + padding.repeat(Math.floor(fillBytes / padding.length)) + padding.slice(0, fillBytes % padding.length);
+  await writeFile(path, initial + tail, { mode: 0o600 });
+  assert.equal(await findCodexTurn(session, messageId, signal, root), turn);
+  await writeFile(path, `${initial}${turnRows.trimEnd()}`, { mode: 0o600 });
+  assert.equal(await findCodexTurn(session, messageId, signal, root), undefined);
+});

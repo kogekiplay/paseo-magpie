@@ -1,6 +1,6 @@
 {
   "name": "paseo-magpie",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Track Magpie quotas, request costs and tokens, actual routes, and provider performance in Paseo.",
   "type": "module",
   "license": "MIT",
@@ -18,15 +18,16 @@
     "index.server.ts",
     "index.client.tsx",
     "client/",
-    "!client/*.test.ts",
     "shared/",
     "server/",
-    "!server/*.test.ts",
-    "assets/"
+    "assets/",
+    "!server/register-tests.ts",
+    "!**/*.test.ts",
+    "!**/*.test.tsx"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test server/*.test.ts client/*.test.ts"
+    "test": "node --import ./server/register-tests.ts --test \"{server,client,shared}/**/*.test.{ts,tsx}\""
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.16.0",

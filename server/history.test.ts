@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getHistory } from "../shared/history.ts";
-import { createHistoryReader, projectHistory } from "./history.ts";
+import { createHistoryReader, createHistorySessions, projectHistory } from "./history.ts";
 
 const base = {
   agent: "codex", t: "2026-11-20T11:15:56.123456+08:00", provider: "codex", providerName: "Codex",
@@ -67,6 +67,7 @@ test("uses period totals across pages and subtracts unknown prompt tokens from t
   };
   const time = "2025-01-02T13:00:00+08:00";
   const unknownTime = "2025-01-02T14:00:00+08:00";
+  const clockSkew = new Date(Date.now() + 45_000).toISOString();
   const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const read = createHistoryReader(async () => ({ url: "http://127.0.0.1:3425/", timeoutMs: 1_000 }), async (url) => {
     const query = new URL(String(url)).searchParams;
@@ -78,6 +79,7 @@ test("uses period totals across pages and subtracts unknown prompt tokens from t
       series: [
         { ...totals, time, by: { byAgent: "private-dimensions" } },
         { ...totals, time: unknownTime, input: 50, cache_read: 0, cache_write: 0, cache_unknown: 50 },
+        { ...totals, time: clockSkew },
         { ...totals, time: future },
       ],
     });
@@ -94,7 +96,8 @@ test("uses period totals across pages and subtracts unknown prompt tokens from t
     tokens: 220, cacheHit: 70 / 150, costUsd: 8.75, unpriced: 4,
   });
   assert.equal(first.overview?.bucket, "hour");
-  assert.deepEqual(first.overview?.series.map((point) => [point.time, point.cacheHit]), [[time, 70 / 150], [unknownTime, undefined]]);
+  assert.deepEqual(first.overview?.series.map((point) => [point.time, point.cacheHit]),
+    [[time, 70 / 150], [unknownTime, undefined], [clockSkew, 70 / 150]]);
   assert.doesNotMatch(JSON.stringify(first), /private-dimensions/);
 });
 
@@ -167,6 +170,125 @@ test("a Paseo directory error leaves Claude Code performance history available",
   assert.equal(result.rows[0].ttftMs, 8_700);
   assert.equal(result.rows[0].session, undefined);
   assert.doesNotMatch(JSON.stringify(result), /private-/);
+});
+
+test("rejects mismatched pagination and cancels an oversized streamed history response", async () => {
+  const config = async () => ({ url: "https://example.test/", timeoutMs: 500 });
+  const readMismatch = createHistoryReader(config, async () => Response.json({ offset: 0, total: 10, rows: [] }));
+  assert.deepEqual(await readMismatch({ period: "7d", offset: 1 }), { state: "unavailable" });
+  let cancelled = false;
+  const endpoint = new ReadableStream<Uint8Array>({
+    pull(controller) { controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1)); },
+    cancel() { cancelled = true; },
+  });
+  // Node accepts a Web stream body. React Native's ambient Response declaration omits it.
+  const body = endpoint as unknown as ConstructorParameters<typeof Response>[0];
+  const readOversize = createHistoryReader(config, async () => new Response(body));
+  assert.deepEqual(await readOversize({ period: "7d", offset: 0 }), { state: "unavailable" });
+  assert.equal(cancelled, true);
+});
+
+test("accepts only the empty clamp to an out-of-range final offset", async () => {
+  const config = async () => ({ url: "https://magpie.example/", timeoutMs: 1_000 });
+  const variants = [
+    [{ offset: 9, total: 9, rows: [] }, { state: "ready", rows: [], offset: 9, total: 9 }],
+    [{ offset: 9, total: 9, rows: [base] }, { state: "unavailable" }],
+    [{ offset: 9, total: 10, rows: [] }, { state: "unavailable" }],
+    [{ offset: 11, total: 11, rows: [] }, { state: "unavailable" }],
+    [{ offset: 10, total: 11, rows: Array(51).fill(base) }, { state: "unavailable" }],
+  ] as const;
+  for (const [body, result] of variants) {
+    const read = createHistoryReader(config, async () => Response.json(body));
+    assert.deepEqual(await read({ period: "today", offset: 10, limit: 50 }), result);
+  }
+});
+
+test("discards old gateway HTTP states and cancels history on switch or unload", async () => {
+  for (const status of [403, 404, 503]) {
+    let generation = 1;
+    const read = createHistoryReader(async () => ({ url: "https://magpie.example/", timeoutMs: 1_000, generation }), async () => {
+      generation++;
+      return new Response(null, { status });
+    }, undefined, () => generation);
+    assert.deepEqual(await read({ period: "today", offset: 0 }), { state: "unavailable" });
+  }
+  for (const reason of ["switch", "unload"]) {
+    const version = new AbortController();
+    const lifetime = new AbortController();
+    let started!: (signal: AbortSignal) => void;
+    const entered = new Promise<AbortSignal>((resolve) => { started = resolve; });
+    const read = createHistoryReader(async () => ({ url: "https://magpie.example/", timeoutMs: 15_000, generation: 1 }),
+      async (_url, options) => {
+        started(options!.signal!);
+        return new Promise<Response>(() => {});
+      }, undefined, () => 1, { lifetime: lifetime.signal, configSignal: () => version.signal });
+    const pending = read({ period: "7d", offset: 0 });
+    const signal = await entered;
+    (reason === "switch" ? version : lifetime).abort();
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(await pending, { state: "unavailable" });
+  }
+});
+
+test("caches complete session scans until expiry, refresh or disposal", async () => {
+  let now = 0;
+  let scans = 0;
+  const sessions = createHistorySessions(() => now);
+  const read = createHistoryReader(async () => ({ url: "https://magpie.example/", timeoutMs: 1_000 }),
+    async () => Response.json({ total: 1, offset: 0, rows: [{ ...base, native_session: "fixture" }] }), sessions.rows);
+  const list = async () => ({
+    entries: [{ agent: { id: "fixture-agent", title: `Scan ${++scans}`, persistence: { provider: "codex", sessionId: "fixture" } } }],
+    pageInfo: { nextCursor: null },
+  });
+  const input = { period: "today", offset: 0 } as const;
+  const title = async (refresh?: boolean) => {
+    const result = await read({ ...input, refresh }, list);
+    return result.state === "ready" ? result.rows[0].session?.title : undefined;
+  };
+  assert.equal(await title(), "Scan 1");
+  now += 5_000;
+  assert.equal(await title(), "Scan 1");
+  assert.equal(await title(true), "Scan 2");
+  now += 10_000;
+  assert.equal(await title(), "Scan 3");
+  sessions.dispose();
+  assert.equal(await title(), undefined);
+  assert.equal(scans, 3);
+});
+
+test("shares an in-flight directory scan and withholds links when its page budget cannot prove uniqueness", async () => {
+  const sessions = createHistorySessions();
+  const config = async () => ({ url: "https://example.test/", timeoutMs: 500 });
+  const read = createHistoryReader(config, async (url) => Response.json({
+    offset: Number(new URL(String(url)).searchParams.get("offset")),
+    total: 2, rows: [{ ...base, native_session: "fixture" }],
+  }), sessions.rows);
+  let calls = 0;
+  let complete!: () => void;
+  const pause = new Promise<void>((resolve) => { complete = resolve; });
+  const list: NonNullable<Parameters<typeof projectHistory>[2]> = async ({ page, timeout }) => {
+    calls++;
+    assert.ok(timeout! > 0 && timeout! <= 1_500);
+    if (!page.cursor) await pause;
+    return {
+      entries: page.cursor ? [] : [{
+        agent: { id: "first", title: "First", persistence: { provider: "codex", sessionId: "fixture" } },
+      }],
+      pageInfo: { nextCursor: String(Number(page.cursor ?? "0") + 1) },
+    };
+  };
+  const first = read({ period: "7d", offset: 0 }, list);
+  const second = read({ period: "7d", offset: 1 }, list);
+  while (calls === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  complete();
+  for (const page of await Promise.all([first, second])) {
+    assert.equal(page.state, "ready");
+    assert.equal(page.rows[0].session, undefined);
+  }
+  assert.equal(calls, 50);
+  sessions.dispose();
 });
 
 test("projects the Magpie ledger columns with their original usage and cost semantics", async () => {

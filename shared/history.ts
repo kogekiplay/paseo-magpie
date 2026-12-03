@@ -93,13 +93,18 @@ const comparisonProvider = z.object({
 const comparisonOutput = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("ready"),
+    snapshot: comparisonId,
     limitedTo: z.number().int().positive().optional(),
     models: z.array(z.object({ id: comparisonId, name: z.string(), providers: z.array(comparisonProvider) })),
   }),
   historyError,
 ]);
 
-const trendInput = z.object({ period: z.enum(historyPeriods), model: comparisonId }).strict();
+const trendInput = z.object({
+  period: z.enum(historyPeriods),
+  model: comparisonId,
+  snapshot: comparisonId.optional(),
+}).strict();
 const measurement = z.object({ value: z.number().positive(), count: z.number().int().positive() });
 const trendPoint = z.object({
   start: timestamp,
@@ -116,6 +121,7 @@ const trendOutput = z.discriminatedUnion("state", [
     providers: z.array(z.object({ id: comparisonId, name: z.string(), points: z.array(trendPoint) })),
   }),
   historyError,
+  z.object({ state: z.literal("expired") }),
 ]);
 
 export const getHistory = defineRpc({ name: "history.list", input: historyInput, output: historyOutput });

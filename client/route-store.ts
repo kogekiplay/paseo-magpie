@@ -40,7 +40,7 @@ export function createRouteStore(
         stop = start(
           (state) => { if (active()) publish(state); },
           () => { if (active()) publish({
-            state: "error", route: null, message: "路由连接已断开，重连后自动更新。",
+            state: "error", code: "disconnected", route: null, message: "路由连接已断开，重连后自动更新。",
           }); },
         );
       }

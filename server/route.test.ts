@@ -118,18 +118,122 @@ test("session replacement, workspace move and provider change discard an in-flig
 });
 
 test("long polling uses a cursor only for its own native session and a sufficient timeout", async () => {
-  for (const session of ["native-session-A", "previous-native-session"]) {
+  for (const sameSession of [true, false]) {
+    let session = agent.sessionId;
+    const after: (string | null)[] = [];
     const read = createRouteReader({
-      resolve: async () => agent, config: async () => ({ ...config, timeoutMs: 5_000 }),
+      resolve: async () => ({ ...agent, sessionId: session }), config: async () => ({ ...config, timeoutMs: 5_000 }),
       request: async (url) => {
         const query = new URL(String(url)).searchParams;
-        assert.equal(query.get("after"), session === agent.sessionId ? "11" : null);
-        assert.equal(query.get("wait"), session === agent.sessionId ? "2" : null);
-        return response();
+        after.push(query.get("after"));
+        assert.equal(query.get("wait"), query.has("after") ? "2" : null);
+        return response(route, session);
       },
     });
-    await read(input, signal(), { session, seq: 11 });
+    const first = await read(input, signal());
+    if (!sameSession) session = "replacement-native-session";
+    await read(input, signal(), first.cursor);
+    assert.deepEqual(after, [null, sameSession ? "11" : null]);
   }
+});
+
+test("idle, remote and native-byte routes keep long polling at the default timeout", async () => {
+  for (const [url, value] of [
+    ["http://localhost:3425/", null],
+    [config.url, { ...route, done: false }],
+    ["http://localhost:3425/", { ...route, done: false, bytes: 0 }],
+  ] as const) {
+    const queries: URLSearchParams[] = [];
+    const read = createRouteReader({
+      resolve: async () => agent,
+      config: async () => ({ url, timeoutMs: 15_000 }),
+      request: async (request) => {
+        const target = new URL(String(request));
+        assert.ok(target.pathname.endsWith("/route"));
+        queries.push(target.searchParams);
+        return response(value);
+      },
+    });
+    const first = await read(input, signal());
+    await read(input, signal(), first.cursor);
+    assert.deepEqual(queries.map((query) => [query.get("after"), query.get("wait")]), [[null, null], ["11", "2"]]);
+  }
+});
+
+test("cancels the old gateway response and clears its cursor before querying a new generation", async () => {
+  let gateway = { ...config, generation: 1, timeoutMs: 5_000 };
+  let version = new AbortController();
+  const requests: { host: string; after: string | null }[] = [];
+  let respond!: (response: Response) => void;
+  let started!: () => void;
+  const reading = new Promise<void>((resolve) => { started = resolve; });
+  const read = createRouteReader({
+    resolve: async () => agent,
+    config: async () => gateway,
+    configSignal: () => version.signal,
+    currentGeneration: () => gateway.generation,
+    request: async (url) => {
+      const address = new URL(String(url));
+      requests.push({ host: address.hostname, after: address.searchParams.get("after") });
+      if (requests.length !== 2) return response();
+      return new Promise<Response>((resolve) => {
+        respond = resolve;
+        started();
+      });
+    },
+  });
+  const first = await read(input, signal());
+  const old = read(input, signal(), first.cursor);
+  await reading;
+  gateway = { ...gateway, url: "https://new-gateway.example.test/", generation: 2 };
+  version.abort();
+  version = new AbortController();
+  const discarded = await old;
+  assert.equal(discarded.state.code, "connecting");
+  assert.equal(discarded.state.route, null);
+  respond(response({ ...route, model: "old/late" }));
+  const fresh = await read(input, signal(), first.cursor);
+  assert.equal(fresh.state.code, "completed");
+  assert.deepEqual(requests, [
+    { host: "gateway.example.test", after: null },
+    { host: "gateway.example.test", after: "11" },
+    { host: "new-gateway.example.test", after: null },
+  ]);
+});
+
+test("publishes a structured route error and never includes the upstream response body", async () => {
+  const lifetime = new AbortController();
+  const watch = createRouteWatcher({
+    resolve: async () => agent,
+    config: async () => config,
+    request: async () => new Response("private-upstream-error", { status: 403 }),
+  });
+  const events: RouteState[] = [];
+  await watch(input, { signal: lifetime.signal, push: async (state) => {
+    events.push(routeStateSchema.parse(state));
+    lifetime.abort();
+  } });
+  assert.equal(events[0].state, "error");
+  assert.equal(events[0].code, "unauthorized");
+  assert.equal(events[0].status, 403);
+  assert.doesNotMatch(JSON.stringify(events), /private-upstream-error/);
+});
+
+test("redacts and bounds optional route and attempt text", async () => {
+  const unsafe = `\u0000${config.apiKey} ${"a".repeat(200)}`;
+  const read = createRouteReader({
+    resolve: async () => agent,
+    config: async () => config,
+    request: async () => response({
+      ...route, kind: unsafe, asked_effort: unsafe, asked_tier: unsafe,
+      effort: unsafe, tier: unsafe, tier_served: unsafe,
+      tries: route.tries.map((item) => ({ ...item, effort: unsafe, tier: unsafe, tier_served: unsafe })),
+    }),
+  });
+  const result = (await read(input, signal())).state.route!;
+  const fields = [result.kind, result.asked_effort, result.asked_tier, result.effort, result.tier, result.tier_served,
+    result.tries[0].effort, result.tries[0].tier, result.tries[0].tier_served];
+  assert.ok(fields.every((text) => text?.length === 160 && !text.includes(config.apiKey) && !text.includes("\u0000")));
 });
 
 test("preserves auxiliary request kind, fallbacks and missing telemetry without inventing values", async () => {
@@ -182,7 +286,10 @@ test("redacts model fields and suppresses raw upstream failure text", async () =
       tries: [{ model: "Bearer private-token", done: true, fail: "private@example.test" }],
     }),
   });
-  const output = JSON.stringify((await read(input, signal())).state);
+  const { state } = await read(input, signal());
+  assert.equal(state.route?.error, "upstream_failed");
+  assert.equal(state.route?.tries[0].fail, "attempt_failed");
+  const output = JSON.stringify(state);
   assert.equal(output.includes(config.apiKey), false);
   assert.equal(output.includes("private-token"), false);
   assert.equal(output.includes("private@example.test"), false);

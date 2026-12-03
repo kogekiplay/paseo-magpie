@@ -1,4 +1,4 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const defaultGatewayUrl = "http://127.0.0.1:3425";
@@ -33,6 +33,12 @@ export const gatewaySettings = defineSettings({
 });
 
 export const gatewayKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
+
+export const watchGatewayVersion = defineSubscription({
+  name: "gateway.watch",
+  input: z.object({}).strict(),
+  event: z.object({ version: z.number().int().nonnegative().safe() }),
+});
 
 const gatewayStatus = z.object({
   url: gatewayUrlSetting,

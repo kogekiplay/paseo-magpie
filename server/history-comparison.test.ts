@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHistoryComparison } from "./history-comparison.ts";
 import { getComparison, getHistory, getTrend } from "../shared/history.ts";
 
@@ -89,6 +90,36 @@ test("continues at the last row when new requests shift offsets and refreshes on
   assert.equal(refreshed.state, "ready");
   assert.equal(refreshed.models[0].providers[0].requests, 601);
   assert.deepEqual(offsets, [0, 484, 0, 484]);
+});
+
+test("matches a unique boundary sequence without duplicating identical ledger rows", async () => {
+  const rows = Array.from({ length: 530 }, (_, index) => index === 498 || index === 499 ? base : { ...base, rid: index });
+  const service = createHistoryComparison(async () => config, async (input) => {
+    const query = new URL(String(input)).searchParams;
+    return respond(rows, Number(query.get("offset")), Number(query.get("limit")));
+  });
+  const comparison = await service.compare({ period: "7d" });
+  assert.equal(comparison.state, "ready");
+  const provider = comparison.models[0].providers[0];
+  assert.equal(provider.requests, rows.length);
+  const details = await service.details({ period: "7d", offset: 498, route: provider.id, snapshot: comparison.snapshot });
+  assert.equal(details.state, "ready");
+  assert.equal(details.total, rows.length);
+  assert.deepEqual(details.rows[0], details.rows[1]);
+  service.dispose();
+});
+
+test("retries a repeated boundary with a wider overlap only once and rejects persistent ambiguity", async () => {
+  const rows = Array.from({ length: 530 }, () => base);
+  const offsets: number[] = [];
+  const service = createHistoryComparison(async () => config, async (input) => {
+    const query = new URL(String(input)).searchParams;
+    offsets.push(Number(query.get("offset")));
+    return respond(rows, offsets.at(-1)!, Number(query.get("limit")));
+  });
+  assert.deepEqual(await service.compare({ period: "30d" }), { state: "unavailable" });
+  assert.deepEqual(offsets, [0, 484, 0, 468]);
+  service.dispose();
 });
 
 test("does not reuse another gateway key's snapshot and rejects a missing page boundary", async () => {
@@ -182,4 +213,155 @@ test("today's trend uses half-open hourly buckets", async () => {
   const page = await service.details({ period: "today", route: model.providers[0].id, bucket: start, offset: 0 });
   assert.equal(page.state, "ready");
   assert.deepEqual(page.rows.map((row) => row.time), [start + 3_599_999]);
+});
+
+test("keeps a pinned snapshot during a soft refresh and releases idle snapshots at hard expiry", async () => {
+  let now = 0;
+  let scans = 0;
+  let respondRefresh!: (response: Response) => void;
+  let startRefresh!: () => void;
+  const next = new Promise<Response>((resolve) => { respondRefresh = resolve; });
+  const entered = new Promise<void>((resolve) => { startRefresh = resolve; });
+  const service = createHistoryComparison(async () => config, async () => {
+    if (++scans === 1) return respond([base], 0, 500);
+    startRefresh();
+    return next;
+  }, { now: () => now, hardTtlMs: 120_040 });
+  const first = await service.compare({ period: "7d" });
+  assert.equal(first.state, "ready");
+  const pinned = { period: "7d", model: first.models[0].id, snapshot: first.snapshot } as const;
+  const original = await service.trend(pinned);
+  assert.equal(original.state, "ready");
+  assert.equal(await service.trend(pinned), original);
+
+  now = 120_001;
+  const refresh = service.compare({ period: "7d" });
+  await entered;
+  assert.equal(await service.trend(pinned), original);
+  const details = await service.details({ period: pinned.period, snapshot: first.snapshot, route: first.models[0].providers[0].id, offset: 0 });
+  assert.equal(details.state, "ready");
+  now = 120_045;
+  await delay(65);
+  now = 120_001;
+  assert.deepEqual(await service.trend(pinned), { state: "expired" });
+
+  respondRefresh(respond([base, base], 0, 500));
+  const second = await refresh;
+  assert.equal(second.state, "ready");
+  assert.notEqual(second.snapshot, first.snapshot);
+  service.dispose();
+  assert.deepEqual(await service.trend({ ...pinned, snapshot: second.snapshot }), { state: "expired" });
+  assert.equal(scans, 2);
+});
+
+test("coalesces and caps in-flight scans and aborts both active scans on disposal", async () => {
+  const active: AbortSignal[] = [];
+  let entered!: () => void;
+  const ready = new Promise<void>((resolve) => { entered = resolve; });
+  const service = createHistoryComparison(async () => config, async (_url, init) => {
+    active.push(init!.signal!);
+    if (active.length === 2) entered();
+    return new Promise<Response>(() => {});
+  });
+  const results = Promise.all([
+    service.compare({ period: "today" }),
+    service.compare({ period: "today", refresh: true }),
+    service.compare({ period: "7d" }),
+    service.trend({ period: "30d", model: "fixture" }),
+  ]);
+  await ready;
+  await delay(0);
+  assert.equal(active.length, 2);
+  service.dispose();
+  assert.ok(active.every((signal) => signal.aborted));
+  assert.deepEqual(await results, Array.from({ length: 4 }, () => ({ state: "unavailable" })));
+});
+
+test("manual detail refresh rescans a pinned route and then expires the old snapshot", async (t) => {
+  let scans = 0;
+  const service = createHistoryComparison(async () => config, async () => respond(Array(++scans).fill(base), 0, 500));
+  t.after(service.dispose);
+  const first = await service.compare({ period: "7d" });
+  assert.equal(first.state, "ready");
+  const input = { period: "7d", snapshot: first.snapshot, route: first.models[0].providers[0].id, offset: 0 } as const;
+  const pinned = await service.details(input);
+  assert.equal(pinned.state, "ready");
+  assert.equal(pinned.total, 1);
+  const refreshed = await service.details({ ...input, refresh: true });
+  assert.equal(refreshed.state, "ready");
+  assert.equal(refreshed.total, 2);
+  assert.deepEqual(await service.details(input), { state: "expired" });
+  assert.equal(scans, 2);
+});
+
+test("configuration and the concurrency queue consume the same comparison RPC budget", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  let configReads = 0;
+  let resumeConfig!: () => void;
+  const configGate = new Promise<void>((resolve) => { resumeConfig = resolve; });
+  let twoActive!: () => void;
+  const queued = new Promise<void>((resolve) => { twoActive = resolve; });
+  const responses: ((response: Response) => void)[] = [];
+  const service = createHistoryComparison(async () => {
+    if (++configReads === 3) await configGate;
+    return config;
+  }, async () => new Promise<Response>((resolve) => {
+    responses.push(resolve);
+    if (responses.length === 2) twoActive();
+  }));
+  t.after(service.dispose);
+  const first = service.compare({ period: "today" });
+  const second = service.compare({ period: "7d" });
+  await queued;
+  const third = service.trend({ period: "30d", model: "fixture" });
+  now += 10_000;
+  resumeConfig();
+  await delay(0);
+  assert.equal(responses.length, 2);
+  now += 15_001;
+  responses[0](respond([base], 0, 500));
+  assert.deepEqual(await third, { state: "unavailable" });
+  assert.equal(responses.length, 2);
+  service.dispose();
+  assert.deepEqual(await Promise.all([first, second]), [{ state: "unavailable" }, { state: "unavailable" }]);
+});
+
+test("evicts the oldest ready period when the shared 100,000-record budget is exceeded", async () => {
+  let now = 0;
+  const total = 34_000;
+  const service = createHistoryComparison(async () => config, async (input) => {
+    const query = new URL(String(input)).searchParams;
+    const offset = Number(query.get("offset"));
+    const limit = Number(query.get("limit"));
+    const rows = Array.from({ length: Math.min(limit, total - offset) }, (_, index) => ({
+      ...base, t: new Date(Date.UTC(2026, 0, 1) - (offset + index) * 1000).toISOString(),
+    }));
+    return Response.json({ offset, total, rows });
+  }, { now: () => now++ });
+  const oldest = await service.compare({ period: "today" });
+  assert.equal(oldest.state, "ready");
+  const middle = await service.compare({ period: "7d" });
+  assert.equal(middle.state, "ready");
+  const newest = await service.compare({ period: "30d" });
+  assert.equal(newest.state, "ready");
+  assert.deepEqual(await service.trend({ period: "today", model: oldest.models[0].id, snapshot: oldest.snapshot }), { state: "expired" });
+  assert.equal((await service.trend({ period: "7d", model: middle.models[0].id, snapshot: middle.snapshot })).state, "ready");
+  assert.equal((await service.trend({ period: "30d", model: newest.models[0].id, snapshot: newest.snapshot })).state, "ready");
+  service.dispose();
+});
+
+test("limits the total number of trend buckets and keeps recent observed requests", async () => {
+  const rows = Array.from({ length: 150 }, (_, index) => ({
+    ...base, t: new Date(2026, 0, 1 + index * 2).toISOString(),
+  }));
+  const service = createHistoryComparison(async () => config, async () => respond(rows, 0, 500));
+  const compared = await service.compare({ period: "30d" });
+  assert.equal(compared.state, "ready");
+  const trend = await service.trend({ period: "30d", model: compared.models[0].id, snapshot: compared.snapshot });
+  assert.equal(trend.state, "ready");
+  assert.equal(trend.buckets.length, 128);
+  assert.equal(trend.providers[0].points.length, 128);
+  assert.ok(trend.buckets.at(-1)!.end > Date.parse(rows.at(-1)!.t));
+  service.dispose();
 });

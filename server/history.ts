@@ -2,13 +2,18 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { historyAccessTypes, historyPageSizes, type HistoryInput, type HistoryOutput, type HistoryRow, type UsageOverviewData } from "../shared/history.ts";
 import { readConfig, type MagpieConfig } from "./config.ts";
-import { redact } from "./source.ts";
+import { safeDisplayText } from "./redact.ts";
+import { abortable, combineSignals, readBoundedJson, throwIfAborted, timeoutSignal } from "./budget.ts";
 
 const count = z.number().int().nonnegative().safe();
 const optionalCount = count.optional().catch(undefined);
 const optionalText = z.string().optional().catch(undefined);
 const optionalCharge = z.number().nonnegative().optional().catch(undefined);
 export const gatewayHistoryPageSize = 500;
+const maxHistoryPageBytes = 4 * 1024 * 1024;
+const directoryBudgetMs = 1_500;
+const directoryPageLimit = 50;
+const directoryCacheMs = 8_000;
 const usageTotals = z.object({
   calls: count, input: count, output: count, cache_read: count, cache_write: count,
   cache_unknown: count.default(0), cost: z.number().nonnegative(), unpriced: count.default(0),
@@ -69,6 +74,7 @@ type SessionDirectory = (options: {
   filter: { includeArchived: true; includeBackground: true };
   sort: [{ key: "created_at"; direction: "asc" }];
   page: { limit: 200; cursor?: string };
+  timeout?: number;
 }) => Promise<{
   entries: { agent: {
     id: string;
@@ -109,7 +115,7 @@ function measureSpeed(row: UsageRow): HistoryRow["speed"] {
 }
 
 function safeLabel(value: string | undefined, secret?: string) {
-  return value ? redact(value, secret).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 160) : "";
+  return value ? safeDisplayText(value, secret, 160) : "";
 }
 
 function displayAccount(row: UsageRow, names: ReadonlyMap<string, string | undefined>, secret?: string) {
@@ -151,7 +157,8 @@ function cacheHitOf(row: UsageRow) {
 }
 
 function sessionKey(provider: string, id: string) {
-  return JSON.stringify([provider, id]);
+  const key = JSON.stringify([provider, id]);
+  return key.length <= 640 ? key : `sha256:${createHash("sha256").update(key).digest("hex")}`;
 }
 
 function requestSessionKey(row: UsageRow) {
@@ -159,19 +166,21 @@ function requestSessionKey(row: UsageRow) {
   return row.agent && id ? sessionKey(row.agent, id) : undefined;
 }
 
-async function findHistorySessions(list: SessionDirectory, rows: HistoryRecord[], secret?: string) {
-  const wanted = new Set(rows.map((request) => request.sessionKey));
+async function findHistorySessions(list: SessionDirectory, signal: AbortSignal) {
   const sessions = new Map<string, HistorySession | undefined>();
-  wanted.delete(undefined);
-  if (!wanted.size) return sessions;
   const cursors = new Set<string>();
   let cursor: string | undefined;
-  do {
-    const { entries, pageInfo } = await list({
+  const deadline = Date.now() + directoryBudgetMs;
+  for (let page = 0; page < directoryPageLimit; page++) {
+    const timeout = deadline - Date.now();
+    if (signal.aborted || timeout <= 0) return;
+    const { entries, pageInfo } = await abortable(list({
       filter: { includeArchived: true, includeBackground: true },
       sort: [{ key: "created_at", direction: "asc" }],
       page: { limit: 200, cursor },
-    });
+      timeout,
+    }), signal);
+    if (entries.length > 200) return;
     for (const { agent } of entries) {
       const identities = [
         [agent.runtimeInfo?.provider, agent.runtimeInfo?.sessionId],
@@ -181,28 +190,61 @@ async function findHistorySessions(list: SessionDirectory, rows: HistoryRecord[]
       for (const [provider, id] of identities) {
         if (!provider || !id) continue;
         const key = sessionKey(provider, id);
-        if (!wanted.has(key)) continue;
         const known = sessions.get(key);
         sessions.set(key, !sessions.has(key) || known?.agentId === agent.id
-          ? { agentId: agent.id, title: safeLabel(agent.title ?? undefined, secret) }
+          ? { agentId: agent.id, title: agent.title && agent.title.length <= 1_000 ? agent.title : "" }
           : undefined);
       }
     }
     cursor = pageInfo.nextCursor ?? undefined;
-    if (cursor && cursors.has(cursor)) return new Map<string, HistorySession>();
-    if (cursor) cursors.add(cursor);
-  } while (cursor);
-  return sessions;
+    if (!cursor) return signal.aborted || Date.now() >= deadline ? undefined : sessions;
+    if (cursors.has(cursor)) return;
+    cursors.add(cursor);
+  }
 }
 
-export async function historyRows(records: HistoryRecord[], secret?: string, list?: SessionDirectory): Promise<HistoryRow[]> {
-  // An unavailable Paseo directory must not hide valid performance data.
-  const sessions = list ? await findHistorySessions(list, records, secret).catch(() => undefined) : undefined;
-  return records.map(({ row, sessionKey }) => {
-    const session = sessionKey ? sessions?.get(sessionKey) : undefined;
-    return session ? { ...row, session } : row;
-  });
+type RowsOptions = { refresh?: boolean; signal?: AbortSignal };
+
+export function createHistorySessions(now = Date.now) {
+  let flight: ReturnType<typeof findHistorySessions> | undefined;
+  let cached: { sessions: NonNullable<Awaited<ReturnType<typeof findHistorySessions>>>; expires: number } | undefined;
+  const lifetime = new AbortController();
+  return {
+    async rows(records: HistoryRecord[], secret?: string, list?: SessionDirectory, options: RowsOptions = {}): Promise<HistoryRow[]> {
+      if (list && !lifetime.signal.aborted && !options.signal?.aborted && records.some(({ sessionKey }) => sessionKey)) {
+        try {
+          let sessions = !options.refresh && cached && cached.expires > now() ? cached.sessions : undefined;
+          if (!sessions) {
+            flight ??= findHistorySessions(list, combineSignals([lifetime.signal, timeoutSignal(directoryBudgetMs)]))
+              .then((found) => {
+                if (found && !lifetime.signal.aborted) cached = { sessions: found, expires: now() + directoryCacheMs };
+                return found;
+              })
+              .catch(() => undefined).finally(() => { flight = undefined; });
+            sessions = await (options.signal ? abortable(flight, options.signal) : flight);
+          }
+          if (sessions && !lifetime.signal.aborted && !options.signal?.aborted) return records.map(({ row, sessionKey }) => {
+            const session = sessionKey ? sessions.get(sessionKey) : undefined;
+            return session ? { ...row, session: { ...session, title: safeLabel(session.title, secret) } } : row;
+          });
+        } catch {
+          // Link only when the directory scan proves the session is unique.
+        }
+      }
+      return records.map(({ row }) => row);
+    },
+    dispose() {
+      lifetime.abort();
+      cached = undefined;
+    },
+  };
 }
+
+export type HistoryRows = ReturnType<typeof createHistorySessions>["rows"];
+
+export const historyRows: HistoryRows = (records, secret, list, options) => {
+  return createHistorySessions().rows(records, secret, list, options);
+};
 
 export function gatewayRequests(values: unknown[]) {
   return values.flatMap((value): UsageRow[] => {
@@ -262,10 +304,11 @@ function projectTotals(totals: z.infer<typeof usageTotals>) {
   };
 }
 
-function decodeUsagePage(body: unknown): UsagePage | undefined {
+function decodeUsagePage(body: unknown, includeOverview = true): UsagePage | undefined {
   const parsed = usagePage.safeParse(body);
   if (!parsed.success) return;
   const page = parsed.data;
+  if (!includeOverview) return page;
   const totals = usageTotals.safeParse(body);
   if (!totals.success) return page;
   const through = (body as { through?: unknown }).through;
@@ -280,17 +323,19 @@ function decodeUsagePage(body: unknown): UsagePage | undefined {
   if (page.rows.some((row) => !!(row && typeof row === "object" && "source" in row && row.source))) return page;
   const chart = usageSeries.safeParse(body);
   const now = Date.now();
-  const series = chart.success ? chart.data.series.filter(({ time }) => Date.parse(time) <= now)
+  const series = chart.success ? chart.data.series.filter(({ time }) => Date.parse(time) <= now + 60_000)
     .map((point) => ({ time: point.time, ...projectTotals(point) })) : [];
   return { ...page, overview: { totals: projectTotals(totals.data), bucket: chart.data?.bucket, series } };
 }
 
-async function projectHistoryPage(page: UsagePage, secret?: string, list?: SessionDirectory): Promise<HistoryOutput> {
+async function projectHistoryPage(
+  page: UsagePage, secret?: string, list?: SessionDirectory, rowsFor = historyRows, options?: RowsOptions,
+): Promise<HistoryOutput> {
   const { rows, offset, total, accounts, overview } = page;
   if (rows.length > Math.max(...historyPageSizes)) return { state: "unavailable" };
   const names = historyAccountNames(accounts);
   const records = gatewayRequests(rows).flatMap((row) => projectHistoryRequest(row, names, secret) ?? []);
-  return { state: "ready", rows: await historyRows(records, secret, list), offset, total, ...(overview ? { overview } : {}) };
+  return { state: "ready", rows: await rowsFor(records, secret, list, options), offset, total, ...(overview ? { overview } : {}) };
 }
 
 export async function projectHistory(body: unknown, secret?: string, list?: SessionDirectory): Promise<HistoryOutput> {
@@ -302,22 +347,25 @@ type GatewayPage = ({ state: "ready" } & UsagePage) | Exclude<HistoryOutput, { s
 
 export async function readGatewayHistoryPage(
   config: MagpieConfig, period: HistoryInput["period"], offset: number, limit: number,
-  request: typeof fetch,
+  request: typeof fetch, options: { signal?: AbortSignal; overview?: boolean } = {},
 ): Promise<GatewayPage> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+  const signal = options.signal ? combineSignals([options.signal, controller.signal]) : controller.signal;
   try {
+    throwIfAborted(signal);
     const url = new URL("v1/magpie/usage/requests", config.url);
     url.search = new URLSearchParams({ period, via: "through", offset: String(offset), limit: String(limit) }).toString();
-    const response = await request(url, {
+    const response = await abortable(request(url, {
       headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
       redirect: "error",
-      signal: controller.signal,
-    });
+      signal,
+    }), signal);
+    if (!response.ok) void response.body?.cancel().catch(() => {});
     if (response.status === 401 || response.status === 403) return { state: "forbidden" };
     if (response.status === 404 || response.status === 405) return { state: "unsupported" };
     if (!response.ok) return { state: "unavailable" };
-    const page = decodeUsagePage(await response.json());
+    const page = decodeUsagePage(await readBoundedJson(response, maxHistoryPageBytes, signal), options.overview);
     return page ? { state: "ready", ...page } : { state: "unavailable" };
   } catch {
     return { state: "unavailable" };
@@ -326,14 +374,31 @@ export async function readGatewayHistoryPage(
   }
 }
 
-export function createHistoryReader(loadConfig: () => Promise<MagpieConfig> = readConfig, request: typeof fetch = fetch) {
-  return async ({ period, offset, limit = historyPageSizes[0] }: HistoryInput, list?: SessionDirectory): Promise<HistoryOutput> => {
+export function createHistoryReader(
+  loadConfig: () => Promise<MagpieConfig> = readConfig, request: typeof fetch = fetch, rowsFor = historyRows,
+  currentGeneration?: () => number,
+  options: { lifetime?: AbortSignal; configSignal?: () => AbortSignal } = {},
+) {
+  const lifetime = options.lifetime ?? new AbortController().signal;
+  const unavailable = { state: "unavailable" } as const;
+  return async ({ period, offset, limit = historyPageSizes[0], refresh }: HistoryInput, list?: SessionDirectory): Promise<HistoryOutput> => {
     try {
-      const config = await loadConfig();
-      const page = await readGatewayHistoryPage(config, period, offset, limit, request);
-      return page.state === "ready" ? projectHistoryPage(page, config.apiKey, list) : page;
+      throwIfAborted(lifetime);
+      const config = await abortable(loadConfig(), lifetime);
+      const gatewaySignal = options.configSignal?.();
+      const signal = gatewaySignal ? combineSignals([lifetime, gatewaySignal]) : lifetime;
+      const current = () => !signal.aborted && (config.generation === undefined || !currentGeneration
+        || config.generation === currentGeneration());
+      if (!current()) return unavailable;
+      const page = await readGatewayHistoryPage(config, period, offset, limit, request, { signal });
+      if (!current()) return unavailable;
+      if (page.state !== "ready") return page;
+      const validOffset = page.offset === offset || (offset > page.total && page.offset === page.total && page.rows.length === 0);
+      if (!validOffset || page.rows.length > limit) return unavailable;
+      const result = await abortable(projectHistoryPage(page, config.apiKey, list, rowsFor, { refresh, signal }), signal);
+      return current() ? result : unavailable;
     } catch {
-      return { state: "unavailable" };
+      return unavailable;
     }
   };
 }

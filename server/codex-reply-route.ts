@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { requestPhaseSchema, requestRouteSchema, type ReplyRoute, type RequestRoute } from "../shared/reply-route.ts";
+import { safeDisplayText } from "./redact.ts";
 
 const maxRouteBytes = 16 * 1024;
 const maxHistoryBytes = 44 * 1024;
@@ -22,6 +23,20 @@ type History = z.infer<typeof historySchema>;
 
 function routeFromEntry({ provider, model, attempts }: RequestRoute): RequestRoute {
   return { provider, model, attempts };
+}
+
+export function sanitizeReplyRoute(route: ReplyRoute, key?: string): ReplyRoute {
+  const safe = (value: string, limit: number) => safeDisplayText(value, key, limit) || "[已隐藏]";
+  const sanitize = ({ provider, model, attempts }: RequestRoute): RequestRoute => ({
+    provider: safe(provider, 150),
+    model: safe(model, 150),
+    attempts: attempts.map((attempt) => ({ ...attempt, route: safe(attempt.route, 300) })),
+  });
+  return {
+    ...route,
+    ...sanitize(route),
+    ...(route.requests && { requests: route.requests.map((request) => ({ ...sanitize(request), phase: request.phase })) }),
+  };
 }
 
 function compareOrder(a: Order, b: Order) {
@@ -62,7 +77,7 @@ async function readHistory(
 ): Promise<ReplyRoute | undefined> {
   try {
     const stat = await lstat(index);
-    if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) return;
+    if (signal.aborted || !stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) return;
     const prefix = `${turn}-`;
     const candidates: z.infer<typeof requestEntrySchema>[] = [];
     const limit = maxHistoryRequests - (anchor ? 1 : 0);

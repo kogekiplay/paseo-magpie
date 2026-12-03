@@ -10,6 +10,7 @@ import {
   type UsageWindow,
 } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
+import { safeDisplayText } from "./redact.ts";
 
 const number = z.number().finite().nullable().optional();
 const spanSchema = z.object({
@@ -63,11 +64,11 @@ export function accountKey(url: string, quota: MagpieQuota): string {
   ]));
 }
 
-export function accountLabel(quota: MagpieQuota): string {
+export function accountLabel(quota: MagpieQuota, secret?: string): string {
   const provider = quota.name || quota.provider;
   const account = quota.alias || quota.user || quota.seat;
-  return [provider, account, quota.from ? `来自 ${quota.from}` : undefined]
-    .filter(Boolean).join(" · ");
+  const label = [provider, account, quota.from ? `来自 ${quota.from}` : undefined].filter(Boolean).join(" · ");
+  return safeDisplayText(label, secret, 160) || "Magpie";
 }
 
 function date(value: string | null | undefined): string | null {
@@ -136,34 +137,35 @@ function unit(value: string | undefined): UsageBalance["unit"] | undefined {
 
 export function quotaReport(
   quota: MagpieQuota,
-  options: { summary?: boolean } = {},
+  options: { summary?: boolean | ((span: Span) => boolean); secret?: string } = {},
 ): UsageReport {
   const windows: UsageWindow[] = [];
   const balances: UsageBalance[] = [];
   const details: UsageDetail[] = [];
   const seen = new Set<string>();
   const addDetail = (id: string, label: string, value: string, warning = false) => {
-    details.push({ id, label, value, ...(warning ? { tone: "warning" as const } : {}) });
+    details.push({ id, label, value: safeDisplayText(value, options.secret), ...(warning ? { tone: "warning" as const } : {}) });
   };
 
   for (const span of quota.windows) {
     const id = spanId(span);
-    const label = spanLabel(span);
+    const label = safeDisplayText(spanLabel(span), options.secret, 160) || "额度";
     // Ambiguous repeated scopes cannot safely become separate pinnable windows.
     if (seen.has(id)) continue;
     seen.add(id);
     const usedPct = percent(span);
     if (!span.text && !span.unlimited && span.balance == null) {
+      const summary = typeof options.summary === "function" ? options.summary(span) : options.summary ?? true;
       windows.push({
         ...windowFromUsedPct({
           id,
           label,
           utilizationPct: usedPct,
           resetsAt: date(span.resetsAt),
-          summary: options.summary ?? true,
+          summary,
           tone: toneFromUsedPct(usedPct),
         }),
-        summary: options.summary ?? true,
+        summary,
         runsOutAt: date(span.runsOutAt),
       });
     }
@@ -205,7 +207,7 @@ export function quotaReport(
   if (quota.error) {
     if (!windows.length && !balances.length && !quota.balance
       && !quota.windows.some((span) => displayText(span) || span.unlimited || span.balance != null)) {
-      return { status: "error", error: quota.error };
+      return { status: "error", error: safeDisplayText(quota.error, options.secret) || "Magpie 无法读取此账号的额度。" };
     }
     addDetail("read-error", "读取异常", quota.error, true);
   }
@@ -215,7 +217,7 @@ export function quotaReport(
   }
   return {
     status: "available",
-    planLabel: quota.plan || undefined,
+    planLabel: quota.plan ? safeDisplayText(quota.plan, options.secret, 160) || undefined : undefined,
     windows,
     ...(balances.length ? { balances } : {}),
     ...(details.length ? { details } : {}),

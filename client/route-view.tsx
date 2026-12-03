@@ -1,13 +1,18 @@
 import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import type { PluginButtonContentProps, PluginButtonIconProps } from "@getpaseo/plugin/client";
+import { useTranslation, type PluginButtonContentProps, type PluginButtonIconProps } from "@getpaseo/plugin/client";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
-  activeRouteStatus, auxiliaryKindLabel, byteLabel, durationLabel, routeFailed, type RouteState,
+  activeRouteStatus, ROUTE_STALLED_AFTER_MS, ROUTE_WAITING_AFTER_MS, routeFailed, type RouteState,
 } from "../shared/route.ts";
-import { magpieIcon } from "../shared/icon.ts";
+import { magpieGlyphIcon, magpieIcon } from "../shared/icon.ts";
 import type { RouteStore } from "./route-store.ts";
+import { getFormatters } from "./format.ts";
+import {
+  localizedAttemptFail, localizedAuxiliaryKind, localizedByteLabel, localizedDurationLabel,
+  localizedRouteError, routeMessages, routeStateMessage,
+} from "./route-i18n.ts";
 
 function Field({ label, value, theme }: { label: string; value?: string; theme: PluginTheme }) {
   if (!value) return null;
@@ -19,28 +24,16 @@ function Field({ label, value, theme }: { label: string; value?: string; theme: 
   );
 }
 
-function stateTitle(state: RouteState, now: number): string {
-  if (state.route) {
-    if (routeFailed(state.route)) return "请求失败";
-    if (state.route.done) return "已完成";
-    const activity = activeRouteStatus(state.route, now);
-    return activity === "stalled" ? "可能卡住" : activity === "waiting" ? "等待响应" : "请求中";
-  }
-  if (state.state === "error") return "暂时离线";
-  if (state.state === "waiting_session") return "等待会话";
-  if (state.state === "waiting_route") return "等待请求";
-  if (state.state === "unsupported" || state.state === "unavailable") return "不可用";
-  return "关联中";
-}
-
 // Use the same platform spinner as Paseo instead of a JS-driven Animated.loop. Memoization
 // keeps byte-counter updates from rendering/restarting the running indicator.
 const RequestIcon = memo(function RequestIcon({ active, size, color }: {
   active: boolean; size: number; color: string;
 }) {
+  const { t } = useTranslation(routeMessages);
   return (
-    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }} accessibilityLabel={active ? "Magpie 请求中" : "Magpie"}>
-      <Icon icon={magpieIcon} size={active ? size * 0.65 : size} color={color} />
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }}
+      accessibilityLabel={t(active ? "iconBusy" : "iconIdle")}>
+      <Icon icon={magpieGlyphIcon} size={active ? size * 0.65 : size} color={color} />
       {active ? <ActivityIndicator animating size={size} color={color} style={{ position: "absolute" }} /> : null}
     </View>
   );
@@ -49,22 +42,81 @@ const RequestIcon = memo(function RequestIcon({ active, size, color }: {
 function useClock(active: boolean): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    setNow(Date.now());
     if (!active) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
   }, [active]);
   return now;
 }
 
-function ContentAge({ at, active, now, theme }: {
-  at?: number; active: boolean; now: number; theme: PluginTheme;
+const ContentAge = memo(function ContentAge({ at, active, theme }: {
+  at?: number; active: boolean; theme: PluginTheme;
 }) {
+  const { t } = useTranslation(routeMessages);
+  const now = useClock(active && at !== undefined);
   if (at === undefined || !active) return null;
-  return <Field label="距最近内容" value={`${Math.max(0, Math.floor((now - at) / 1_000))} 秒`} theme={theme} />;
-}
+  const seconds = Math.max(0, Math.floor((now - at) / 1_000));
+  return <Field label={t("contentAge")} value={t("secondsValue", { seconds })} theme={theme} />;
+});
 
-export function createRouteSurfaces(store: RouteStore) {
+const RouteStatusBadge = memo(function RouteStatusBadge({ state, active, theme }: {
+  state: RouteState; active: boolean; theme: PluginTheme;
+}) {
+  const { t } = useTranslation(routeMessages);
+  const contentAt = active ? state.route?.contentAt : undefined;
+  const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    if (contentAt === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const current = Date.now();
+      setNow(current);
+      const elapsed = Math.max(0, current - contentAt);
+      const nextThreshold = elapsed < ROUTE_WAITING_AFTER_MS
+        ? ROUTE_WAITING_AFTER_MS - elapsed
+        : elapsed < ROUTE_STALLED_AFTER_MS
+          ? ROUTE_STALLED_AFTER_MS - elapsed
+          : undefined;
+      if (nextThreshold === undefined) return;
+      timer = setTimeout(schedule, nextThreshold + 25);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [contentAt]);
+
+  const route = state.route;
+  const activity = active && route ? activeRouteStatus(route, now) : undefined;
+  const tone = state.state === "error" || (route && routeFailed(route))
+    ? theme.colors.statusDanger
+    : activity === "waiting" || activity === "stalled"
+      ? theme.colors.statusWarning
+      : active ? theme.colors.accent : theme.colors.foregroundMuted;
+
+  let label: string;
+  if (route) {
+    if (routeFailed(route)) label = t("statusFailed");
+    else if (route.done) label = t("statusDone");
+    else label = activity === "stalled" ? t("statusStalled") : activity === "waiting" ? t("statusWaiting") : t("statusRequesting");
+  } else if (state.state === "error") {
+    label = t("statusOffline");
+  } else if (state.state === "waiting_session") {
+    label = t("statusWaitingSession");
+  } else if (state.state === "waiting_route") {
+    label = t("statusWaitingRoute");
+  } else if (state.state === "unsupported" || state.state === "unavailable") {
+    label = t("statusUnavailable");
+  } else {
+    label = t("statusConnecting");
+  }
+
+  return <Text style={{ color: tone, fontSize: 12 }}>{label}</Text>;
+});
+
+export function createRouteSurfaces(store: RouteStore, onPopoverChange?: (open: boolean) => void) {
   function RouteIcon({ size, color }: PluginButtonIconProps) {
     // Subscribe only while Paseo mounts this composer's icon. Opening the details shares it.
     const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -72,85 +124,105 @@ export function createRouteSurfaces(store: RouteStore) {
   }
 
   function RouteContent({ theme, layout }: PluginButtonContentProps) {
+    const { t, locale } = useTranslation(routeMessages);
     const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+
+    useEffect(() => {
+      onPopoverChange?.(true);
+      return () => { onPopoverChange?.(false); };
+    }, []);
+
     const route = state.route;
     const active = Boolean(route && !route.done && !routeFailed(route));
-    const now = useClock(active && route?.contentAt !== undefined);
-    const activity = active && route ? activeRouteStatus(route, now) : undefined;
-    const tone = state.state === "error" || (route && routeFailed(route))
-      ? theme.colors.statusDanger : activity === "waiting" || activity === "stalled"
-        ? theme.colors.statusWarning : active ? theme.colors.accent : theme.colors.foregroundMuted;
+    const formatters = getFormatters(locale);
+    const requestTime = route ? formatters.dateTime.format(new Date(route.time)) : undefined;
+
     return (
-      <View style={{ gap: 16, width: layout.compact ? "100%" : 380, maxWidth: "100%" }}>
+      <View style={{ gap: 12, width: layout.compact ? "100%" : 380, maxWidth: "100%" }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Icon icon={magpieIcon} size={22} />
-          <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>Magpie 路由</Text>
-          <Text style={{ color: tone, fontSize: 12 }}>{stateTitle(state, now)}</Text>
+          <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{t("title")}</Text>
+          <RouteStatusBadge state={state} active={active} theme={theme} />
         </View>
-        {!route ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{state.message}</Text>
-        ) : null}
-        {route ? (
-          <>
-            {route.kind ? (
-              <Text style={{ color: theme.colors.statusWarning, fontSize: 13, lineHeight: 19 }}>
-                辅助请求 · {auxiliaryKindLabel(route.kind)}。这条记录不代表主对话请求。
-              </Text>
-            ) : null}
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>实际路由</Text>
-              <Text selectable style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "600" }}>
-                {route.model || "尚未提供"}
-              </Text>
-            </View>
-            <View style={{ gap: 12 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 28 }}>
-                <Field label="已接收" value={byteLabel(route.bytes)} theme={theme} />
-                <ContentAge at={route.contentAt} active={active} now={now} theme={theme} />
-              </View>
-              <Field label="请求模型" value={route.asked} theme={theme} />
-              <Field label="路由组" value={route.group} theme={theme} />
-              <Field label="响应模型" value={route.served} theme={theme} />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 20 }}>
-                <Field label="请求推理强度" value={route.asked_effort} theme={theme} />
-                <Field label="路由推理强度" value={route.effort} theme={theme} />
-              </View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 20 }}>
-                <Field label="请求服务层级" value={route.asked_tier} theme={theme} />
-                <Field label="路由服务层级" value={route.tier} theme={theme} />
-                <Field label="响应服务层级" value={route.tier_served} theme={theme} />
-              </View>
-              <Field label="请求时间（本地）" value={new Date(route.time).toLocaleString("zh-CN", { hour12: false })} theme={theme} />
-              <Field label="HTTP 状态" value={route.status === undefined ? undefined : String(route.status)} theme={theme} />
-            </View>
-            {route.error ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{route.error}</Text> : null}
-            {route.tries.length ? (
-              <View style={{ gap: 10, paddingTop: 14, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {route.tries.length > 1 ? `尝试记录 · ${route.tries.length - 1} 次回退` : "尝试记录"}
+        <ScrollView style={{ maxHeight: layout.compact ? 420 : 520 }} contentContainerStyle={{ gap: 16 }}>
+          {!route ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+              {routeStateMessage(state, t)}
+            </Text>
+          ) : null}
+          {route ? (
+            <>
+              {route.kind ? (
+                <Text style={{ color: theme.colors.statusWarning, fontSize: 13, lineHeight: 19 }}>
+                  {t("auxiliaryNotice", { kind: localizedAuxiliaryKind(route.kind, t) })}
                 </Text>
-                {route.tries.map((attempt, index) => (
-                  <View key={index} style={{ gap: 4 }}>
-                    <Text selectable style={{ color: theme.colors.foreground, fontSize: 13 }}>
-                      {index + 1}. {attempt.model || "未知模型"}
-                    </Text>
-                    <Text style={{ color: attempt.fail || (attempt.status ?? 0) >= 400 ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: 12 }}>
-                      {attempt.fail || (attempt.status ?? 0) >= 400 ? "失败" : attempt.done ? "已结束" : "进行中"}
-                      {attempt.status === undefined ? "" : ` · HTTP ${attempt.status}`}
-                      {attempt.ms === undefined ? "" : ` · ${durationLabel(attempt.ms)}`}
-                      {attempt.effort ? ` · ${attempt.effort}` : ""}
-                      {attempt.tier_served || attempt.tier ? ` · ${attempt.tier_served || attempt.tier}` : ""}
-                    </Text>
-                    {attempt.fail ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{attempt.fail}</Text> : null}
-                  </View>
-                ))}
+              ) : null}
+              <View style={{ gap: 6 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("actualRoute")}</Text>
+                <Text selectable style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "600" }}>
+                  {route.model || t("notProvided")}
+                </Text>
               </View>
-            ) : null}
-          </>
-        ) : null}
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 17 }}>
-          自动更新 · 仅当前会话的近期记录{"\n"}Magpie 路由接口不提供所用账号。
-        </Text>
+              <View style={{ gap: 12 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 28 }}>
+                  <Field label={t("received")} value={localizedByteLabel(route.bytes, t)} theme={theme} />
+                  <ContentAge at={route.contentAt} active={active} theme={theme} />
+                </View>
+                <Field label={t("requestedModel")} value={route.asked} theme={theme} />
+                <Field label={t("routeGroup")} value={route.group} theme={theme} />
+                <Field label={t("servedModel")} value={route.served} theme={theme} />
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 20 }}>
+                  <Field label={t("askedEffort")} value={route.asked_effort} theme={theme} />
+                  <Field label={t("routeEffort")} value={route.effort} theme={theme} />
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 20 }}>
+                  <Field label={t("askedTier")} value={route.asked_tier} theme={theme} />
+                  <Field label={t("routeTier")} value={route.tier} theme={theme} />
+                  <Field label={t("servedTier")} value={route.tier_served} theme={theme} />
+                </View>
+                <Field label={t("requestTime")} value={requestTime} theme={theme} />
+                <Field label={t("httpStatus")} value={route.status === undefined ? undefined : String(route.status)} theme={theme} />
+              </View>
+              {route.error ? (
+                <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+                  {localizedRouteError(route.error, t)}
+                </Text>
+              ) : null}
+              {route.tries.length ? (
+                <View style={{ gap: 10, paddingTop: 14, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    {route.tries.length > 1 ? t("attemptsWithFallback", { count: route.tries.length - 1 }) : t("attempts")}
+                  </Text>
+                  {route.tries.map((attempt, index) => {
+                    const failed = Boolean(attempt.fail) || (attempt.status ?? 0) >= 400;
+                    return (
+                      <View key={index} style={{ gap: 4 }}>
+                        <Text selectable style={{ color: theme.colors.foreground, fontSize: 13 }}>
+                          {index + 1}. {attempt.model || t("unknownModel")}
+                        </Text>
+                        <Text style={{ color: failed ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: 12 }}>
+                          {failed ? t("attemptFailed") : attempt.done ? t("attemptDone") : t("attemptRunning")}
+                          {attempt.status === undefined ? "" : ` · HTTP ${attempt.status}`}
+                          {attempt.ms === undefined ? "" : ` · ${localizedDurationLabel(attempt.ms, t)}`}
+                          {attempt.effort ? ` · ${attempt.effort}` : ""}
+                          {attempt.tier_served || attempt.tier ? ` · ${attempt.tier_served || attempt.tier}` : ""}
+                        </Text>
+                        {attempt.fail ? (
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                            {localizedAttemptFail(attempt.fail, t)}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </>
+          ) : null}
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 17 }}>
+            {t("footerNote")}
+          </Text>
+        </ScrollView>
       </View>
     );
   }
