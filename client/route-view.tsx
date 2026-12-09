@@ -113,7 +113,7 @@ const RouteStatusBadge = memo(function RouteStatusBadge({ state, active, theme }
     label = t("statusConnecting");
   }
 
-  return <Text style={{ color: tone, fontSize: 12 }}>{label}</Text>;
+  return <Text numberOfLines={1} style={{ color: tone, fontSize: 12, fontWeight: "500", flexShrink: 0 }}>{label}</Text>;
 });
 
 export function createRouteSurfaces(store: RouteStore, onPopoverChange?: (open: boolean) => void) {
@@ -138,13 +138,22 @@ export function createRouteSurfaces(store: RouteStore, onPopoverChange?: (open: 
     const requestTime = route ? formatters.dateTime.format(new Date(route.time)) : undefined;
 
     return (
-      <View style={{ gap: 12, width: layout.compact ? "100%" : 380, maxWidth: "100%" }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={{ flex: 1, minHeight: 0, width: layout.compact ? "100%" : 380, maxWidth: "100%" }}>
+        <View style={{
+          flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0,
+          paddingHorizontal: 16, paddingTop: 14, paddingBottom: 12,
+          borderBottomWidth: 1, borderBottomColor: theme.colors.border,
+        }}>
           <Icon icon={magpieIcon} size={22} />
-          <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{t("title")}</Text>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>
+            {t("title")}
+          </Text>
           <RouteStatusBadge state={state} active={active} theme={theme} />
         </View>
-        <ScrollView style={{ maxHeight: layout.compact ? 420 : 520 }} contentContainerStyle={{ gap: 16 }}>
+        <ScrollView
+          style={{ flex: 1, minHeight: 0 }}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: 16, gap: 14 }}
+        >
           {!route ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
               {routeStateMessage(state, t)}
@@ -159,7 +168,7 @@ export function createRouteSurfaces(store: RouteStore, onPopoverChange?: (open: 
               ) : null}
               <View style={{ gap: 6 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("actualRoute")}</Text>
-                <Text selectable style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "600" }}>
+                <Text selectable style={{ color: theme.colors.foreground, fontSize: 19, lineHeight: 25, fontWeight: "600" }}>
                   {route.model || t("notProvided")}
                 </Text>
               </View>
