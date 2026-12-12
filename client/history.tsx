@@ -10,7 +10,7 @@ import { Modal, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { watchGatewayVersion } from "../shared/gateway-settings.ts";
 import {
   getComparison, getHistory, historyPeriods,
-  type ComparisonOutput, type HistoryInput, type HistoryOutput, type HistoryPageSize,
+  type ComparisonOutput, type HistoryInput, type HistoryOutput, type HistoryPageSize, type HistorySource,
 } from "../shared/history.ts";
 import { magpieIcon } from "../shared/icon.ts";
 import {
@@ -19,7 +19,7 @@ import {
 import { getFormatters } from "./format.ts";
 import { PerformanceComparison } from "./history-compare.tsx";
 import { HistoryRequestsView } from "./history-requests.tsx";
-import { historyMessages, type RouteFilter } from "./history-shared.ts";
+import { historyMessages, nextHistorySource, type RouteFilter } from "./history-shared.ts";
 import type { TrendViewState } from "./history-trend.tsx";
 import type { UsageMetric } from "./usage-overview.tsx";
 import { useScopedRpcQuery } from "./use-rpc-query.ts";
@@ -36,6 +36,7 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
 
   const [view, setView] = useState<"requests" | "compare">("requests");
   const [requestPeriod, setRequestPeriod] = useState<HistoryInput["period"]>("today");
+  const [requestSource, setRequestSource] = useState<HistorySource>("all");
   const [comparisonPeriod, setComparisonPeriod] = useState<HistoryInput["period"]>("7d");
   const [modelId, setModelId] = useState<string>();
   const [route, setRoute] = useState<RouteFilter>();
@@ -59,8 +60,8 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
   const setSizeOpen = useCallback((open: boolean) => setMenu(open ? "pages" : undefined), []);
   const period = view === "compare" ? comparisonPeriod : requestPeriod;
 
-  // Strictly isolate cached ready data by gateway epoch, period, route, and bucket.
-  const filterKey = `${gatewayEpoch}:${requestPeriod}:${route?.id ?? ""}:${route?.bucket ?? ""}`;
+  // Strictly isolate cached ready data by gateway epoch, period, source, route, and bucket.
+  const filterKey = `${gatewayEpoch}:${requestPeriod}:${requestSource}:${route?.id ?? ""}:${route?.bucket ?? ""}`;
   const requestKey = `${filterKey}:${route?.snapshot ?? ""}:${offset}:${limit}:${requestRevision}`;
   const comparisonScopeKey = `${gatewayEpoch}:${comparisonPeriod}`;
   const comparisonRequestKey = `${comparisonScopeKey}:${comparisonAttempt}`;
@@ -74,6 +75,7 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
       requestRefreshRef.current = false;
       return readHistory({
         period: requestPeriod,
+        ...(route ? {} : { source: requestSource }),
         offset,
         limit,
         route: route?.id,
@@ -122,6 +124,7 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
     historyQuery.clear();
     comparisonQuery.clear();
     setRoute(undefined);
+    setRequestSource("all");
     setModelId(undefined);
     setTrendStates({});
     previousRequestPeriodRef.current = undefined;
@@ -161,6 +164,13 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
 
   const go = useCallback((page: number) => { setOffset((page - 1) * limit); setMenu(undefined); }, [limit]);
   const changeSize = useCallback((size: HistoryPageSize) => { setLimit(size); setOffset(0); setMenu(undefined); }, []);
+  const selectSource = useCallback((clicked: HistorySource) => {
+    const next = nextHistorySource(requestSource, clicked);
+    setMenu(undefined);
+    if (next === requestSource) return;
+    setRequestSource(next);
+    setOffset(0);
+  }, [requestSource]);
   const changePeriod = useCallback((value: HistoryInput["period"]) => {
     if (view === "compare") {
       setComparisonPeriod(value);
@@ -320,6 +330,8 @@ function HistoryList({ theme, layout, navigation, host }: PluginScreenProps) {
           compactRows={compactRows}
           platform={layout.platform}
           formatters={formatters}
+          requestSource={requestSource}
+          selectSource={selectSource}
           route={route}
           page={page}
           exactResponse={exactResponse}

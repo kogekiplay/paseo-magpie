@@ -17,7 +17,7 @@ test("keeps gateway timing and separates measured speed, lower bounds and unavai
     { ...base, out: 1_200, flow_ms: 300 },
     { ...base, out: 1_200, err: "private upstream error" },
     { ...base, source: "log" },
-  ] });
+  ] }, undefined, undefined, "through");
 
   assert.equal(result.state, "ready");
   assert.equal(result.offset, 30);
@@ -26,7 +26,7 @@ test("keeps gateway timing and separates measured speed, lower bounds and unavai
   ]);
   assert.equal(result.rows[5].outcome, "failed");
   assert.deepEqual(result.rows[0], {
-    time: Date.parse(base.t), agent: "Codex", provider: "Codex", model: "served-model", outcome: "completed",
+    time: Date.parse(base.t), source: "gateway", agent: "Codex", provider: "Codex", model: "served-model", outcome: "completed",
     status: 200, outputTokens: 600, ttftMs: 8_700, durationMs: 12_000, speed: { tps: 600_000 / 3_300, lowerBound: false },
   });
 });
@@ -47,11 +47,11 @@ test("reads one gateway page across agents in ledger order and exposes only allo
       { ...base, source: "local" },
     ] });
   });
-  const result = await read({ period: "7d", offset: 100, limit: 100 });
+  const result = await read({ period: "7d", offset: 100, limit: 100, source: "through" });
   assert.equal(result.state, "ready");
   assert.equal(result.offset, 100);
   assert.equal(result.total, 106);
-  assert.deepEqual(result.rows.map((row) => row.agent), ["Lab Agent", "Claude Code", "opencode", "[已隐藏]", "Codex"]);
+  assert.deepEqual(result.rows.map((row) => row.agent), ["Lab Agent", "Claude Code", "OpenCode", "[已隐藏]", "Codex"]);
   assert.deepEqual(result.rows.map((row) => row.time), [Date.parse("2026-11-20T11:16:00+08:00"), ...Array(4).fill(Date.parse(base.t))]);
   assert.equal(result.rows[0].model, "[已隐藏]");
   assert.match(result.rows[0].account ?? "", /^#[a-f0-9]{6}$/);
@@ -71,7 +71,7 @@ test("uses period totals across pages and subtracts unknown prompt tokens from t
   const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const read = createHistoryReader(async () => ({ url: "http://127.0.0.1:3425/", timeoutMs: 1_000 }), async (url) => {
     const query = new URL(String(url)).searchParams;
-    assert.equal(query.get("via"), "through");
+    assert.equal(query.has("via"), false);
     return Response.json({
       ...totals, through: totals,
       rows: [base], total: 182, offset: Number(query.get("offset")),
@@ -105,11 +105,149 @@ test("preserves the request list when gateway totals are missing or include dire
   const page = { rows: [base], offset: 0, total: 1 };
   const totals = { calls: 50, input: 500, output: 100, cache_read: 100, cache_write: 0, cost: 1 };
   for (const response of [page, { ...page, ...totals, through: { ...totals, calls: 1 } }]) {
-    const result = await projectHistory(response);
+    const result = await projectHistory(response, undefined, undefined, "through");
     assert.equal(result.state, "ready");
     assert.equal(result.rows.length, 1);
     assert.equal(result.overview, undefined);
   }
+});
+
+test("requests the selected scope while keeping the full period's source counts and the selected chart", async () => {
+  const through = { calls: 7, input: 90, output: 10, cache_read: 4, cache_write: 1, cost: 2 };
+  const direct = { calls: 2, input: 20, output: 11, cache_read: 8, cache_write: 2, cost: 0.5 };
+  const reported = { calls: 3, input: 11, output: 6, cache_read: 0, cache_write: 0, cost: 0 };
+  const all = { calls: 12, input: 121, output: 27, cache_read: 12, cache_write: 3, cost: 2.5 };
+  const sources = {
+    all: { requests: 12, tokens: 163 }, through: { requests: 7, tokens: 105 },
+    direct: { requests: 2, tokens: 41 }, reported: { requests: 3, tokens: 17 },
+  };
+  const local = { ...base, source: "log" };
+  const app = { ...base, source: "reported" };
+  const time = "2025-01-02T13:00:00+08:00";
+  for (const [source, totals, rows, expected] of [
+    [undefined, all, [base, local, app], ["gateway", "local", "reported"]],
+    ["all", all, [base, local, app], ["gateway", "local", "reported"]],
+    ["through", through, [base], ["gateway"]],
+    ["direct", direct, [local], ["local"]],
+    ["reported", reported, [app], ["reported"]],
+  ] as const) {
+    const read = createHistoryReader(async () => ({ url: "https://magpie.example/", timeoutMs: 1_000 }), async (url) => {
+      const query = new URL(String(url)).searchParams;
+      assert.deepEqual(query.getAll("via"), !source || source === "all" ? [] : [source]);
+      return Response.json({
+        offset: 0, total: totals.calls, rows, ...totals, through, direct,
+        reported: { calls: 3, input: 11, output: 6 },
+        bucket: "day", series: [{ ...totals, time }],
+      });
+    });
+    const input = getHistory.input.parse({ period: "7d", offset: 0, source });
+    const page = getHistory.output.parse(await read(input));
+    assert.equal(page.state, "ready");
+    assert.deepEqual(page.rows.map((row) => row.source), expected);
+    assert.deepEqual(page.sources, sources);
+    assert.equal(page.overview?.totals.requests, totals.calls);
+    assert.equal(page.overview?.totals.tokens, sources[source ?? "all"].tokens);
+    assert.deepEqual(page.overview?.series, [{ ...page.overview?.totals, time }]);
+  }
+  assert.equal(getHistory.input.safeParse({ period: "7d", offset: 0, source: "log" }).success, false);
+});
+
+test("filters mixed pages from older gateways and withholds mismatched overviews independently of source counts", async () => {
+  const totals = { calls: 6, input: 60, output: 0, cache_read: 0, cache_write: 0, cost: 0 };
+  const blocks = { through: totals, direct: totals, reported: totals };
+  const mixed = [base, { ...base, source: "" }, { ...base, source: "log" }, { ...base, source: "reported" }];
+  for (const [source, expected, matching] of [
+    ["through", ["gateway", "gateway"], mixed.slice(0, 2)],
+    ["direct", ["local"], [mixed[2]]],
+    ["reported", ["reported"], [mixed[3]]],
+  ] as const) {
+    for (const data of [{ rows: mixed }, { rows: matching, calls: 18 }, { rows: matching, input: 180 }]) {
+      const result = await projectHistory({ offset: 0, total: 18, ...totals, ...blocks, ...data }, undefined, undefined, source);
+      assert.equal(result.state, "ready");
+      assert.deepEqual(result.rows.map((row) => row.source), expected);
+      assert.equal(result.overview, undefined);
+      assert.deepEqual(result.sources?.all, { requests: 18, tokens: 180 });
+    }
+  }
+});
+
+test("decodes sparse source totals without top-level totals and rejects unsafe or malformed breakdowns", async () => {
+  const page = { offset: 0, total: 2, rows: [base], through: { calls: 1, input: 1 }, direct: { calls: 1 } };
+  const sparse = await projectHistory(page);
+  assert.equal(sparse.state, "ready");
+  assert.deepEqual(sparse.sources, {
+    all: { requests: 2, tokens: 1 }, through: { requests: 1, tokens: 1 },
+    direct: { requests: 1, tokens: 0 }, reported: { requests: 0, tokens: 0 },
+  });
+  assert.equal(sparse.overview, undefined);
+  for (const invalid of [
+    { through: undefined }, { direct: { calls: -1 } }, { reported: { calls: 1.5 } },
+    { through: { calls: 1, input: Number.MAX_SAFE_INTEGER, output: 1 } },
+    { direct: { calls: 1, cache_read: Number.MAX_SAFE_INTEGER } },
+    { reported: { calls: Number.MAX_SAFE_INTEGER } },
+  ]) {
+    const result = await projectHistory({ ...page, ...invalid });
+    assert.equal(result.state, "ready");
+    assert.equal(result.rows.length, 1);
+    assert.equal(result.sources, undefined);
+  }
+});
+
+test("projects local session labels and masked accounts without gateway-only fields", async () => {
+  const local = {
+    t: base.t, source: "log", agent: "agy", provider: "session-unknown", providerName: "Local session",
+    model: "local-model", status: 0, access: "api", ep: "/v1/responses", ws: true,
+    host: "host as private-host", providerAccount: "private-account",
+  };
+  const email = "lily@example.net";
+  const result = await projectHistory({ offset: 0, total: 5, rows: [
+    local,
+    { ...local, signed_in: { id: "private-id", name: " Signed in " }, session_provider: "Other", session_account: email },
+    { ...local, signed_in: { id: 1 }, session_provider: "private-key", agent: "opencode", err: "private-error" },
+    { ...local, agentName: "Custom Agent", session_provider: "Vendor", served: "served", canceled: true },
+    { ...base, source: "reported", providerAccount: email, access: "api", ep: "/v1/responses" },
+  ] }, "private-key");
+  assert.equal(result.state, "ready");
+  const [unknown, signed, failed, canceled, app] = result.rows;
+  assert.deepEqual(unknown, {
+    time: Date.parse(base.t), source: "local", agent: "Antigravity CLI", provider: "", model: "local-model", outcome: "completed",
+  });
+  assert.equal(signed.provider, "Signed in");
+  assert.match(signed.account ?? "", /^li•• #[a-f0-9]{6}$/);
+  assert.equal(failed.agent, "OpenCode");
+  assert.equal(failed.provider, "[已隐藏]");
+  assert.equal(failed.outcome, "failed");
+  assert.equal(canceled.agent, "Custom Agent");
+  assert.equal(canceled.provider, "Vendor");
+  assert.equal(canceled.model, "served");
+  assert.equal(canceled.outcome, "canceled");
+  assert.equal(app.account, signed.account);
+  assert.equal(app.provider, "Codex");
+  assert.equal(app.access, "api");
+  assert.equal(app.protocol?.upstream, "Responses");
+  assert.doesNotMatch(JSON.stringify(result), /private-|example\.net|lily|session-unknown|Local session/);
+});
+
+test("links local Antigravity CLI and Claude Desktop sessions by provider alias only when unique", async () => {
+  const session = "b9b6711c-2451-4a52-8d00-4f1d8a5b8782";
+  const local = { ...base, source: "log", agent: "agy", session };
+  const entry = (id: string, provider: string, sessionId = session) => ({
+    agent: { id, title: id, persistence: { provider, sessionId } },
+  });
+  const result = await projectHistory({ offset: 0, total: 3, rows: [
+    local, { ...local, agent: "claude-desktop" }, { ...local, session: "duplicate" },
+  ] }, undefined, async () => ({
+    entries: [
+      entry("other", "codex"), entry("ag", "antigravity"), entry("desktop", "claude"),
+      entry("first", "antigravity", "duplicate"), entry("second", "antigravity", "duplicate"),
+    ],
+    pageInfo: { nextCursor: null },
+  }));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.rows.map((row) => row.session), [
+    { agentId: "ag", title: "ag" }, { agentId: "desktop", title: "desktop" }, undefined,
+  ]);
+  assert.equal(JSON.stringify(result).includes(session), false);
 });
 
 test("links only unique native sessions on the selected host and reads their current Paseo titles", async () => {
@@ -319,7 +457,7 @@ test("projects the Magpie ledger columns with their original usage and cost sema
   assert.equal(priced.cacheHit, 250_624 / (452 + 250_624 + 2_000));
   assert.equal(priced.costUsd, 0.0261);
   assert.equal(priced.credits, 0);
-  assert.equal(free.model, "");
+  assert.equal(free.model, "alias");
   assert.equal(free.requestedModel, undefined);
   assert.equal(free.inputTokens, 0);
   assert.equal(free.outputTokens, 0);

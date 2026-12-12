@@ -7,14 +7,17 @@ import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client"
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   historyPageSizes, type HistoryOutput, type HistoryPageSize, type HistoryRow,
+  type HistorySource, type HistorySourceBreakdown,
 } from "../shared/history.ts";
 import {
   compactControlInset, Control, footerHeight, footerRadius, toolbarRadius, touchControlHeight,
 } from "./control.tsx";
 import { isFocusVisible, type LocaleFormatters } from "./format.ts";
 import {
-  formatCacheHit, formatCost, formatTiming, historyMessages, numericTextStyle,
-  tableGutter, timingColor, timingThresholds, type HistoryTheme, type RouteFilter,
+  emptyMessageKey, formatCacheHit, formatCompactAgentProvider, formatCost, formatTiming,
+  historyMessages, numericTextStyle, resolveRowProvider, resolveRowStatus, sourceLabelKey,
+  tableGutter, timingColor, timingThresholds, visibleHistorySources,
+  type HistoryTheme, type RouteFilter,
 } from "./history-shared.ts";
 import { UsageOverview, type UsageMetric } from "./usage-overview.tsx";
 
@@ -25,10 +28,10 @@ const tableColumns = ["time", "agent", "session", "requested", "provider", "mode
 type TableColumn = (typeof tableColumns)[number];
 
 const columnSizes: Record<TableColumn, ViewStyle> = {
-  time: { width: 68 }, agent: { width: 68 },
+  time: { width: 68 }, agent: { width: 82 },
   session: { flex: 1.35 }, requested: { flex: 1.3 }, provider: { flex: 1.95 }, model: { flex: 1.2 },
   input: { width: 52 }, output: { width: 52 }, cache: { width: 75 }, cost: { width: 63 },
-  ttft: { width: 62 }, duration: { width: 59 }, speed: { width: 83 }, status: { width: 54 },
+  ttft: { width: 66 }, duration: { width: 64 }, speed: { width: 83 }, status: { width: 66 },
 };
 
 function isMetric(column: TableColumn): column is MetricColumn {
@@ -48,6 +51,171 @@ interface KeyEventHost {
   addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
   removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
 }
+
+const SourceFilterBar = memo(function SourceFilterBar({
+  sources, selected, onSelect, theme, compact, formatters,
+}: {
+  sources: HistorySourceBreakdown;
+  selected: HistorySource;
+  onSelect: (source: HistorySource) => void;
+  theme: HistoryTheme;
+  compact: boolean;
+  formatters: LocaleFormatters;
+}) {
+  const { t } = useTranslation(historyMessages);
+  const { colors } = theme;
+  const [focusedSource, setFocusedSource] = useState<HistorySource>();
+  const [hoveredSource, setHoveredSource] = useState<HistorySource>();
+  const visible = visibleHistorySources(sources, selected);
+
+  if (visible.length === 0) return null;
+
+  const renderCard = (source: HistorySource) => {
+    const isSelected = source === selected;
+    const isFocused = focusedSource === source;
+    const isHovered = hoveredSource === source;
+    const summary = sources[source];
+    const label = t(sourceLabelKey(source));
+    const requestsText = t("sourceRequests", { size: formatters.count.format(summary.requests) });
+    const tokensText = t("sourceTokens", { tokens: formatters.tokenCompact.format(summary.tokens) });
+    const valueText = t("sourceSummaryValue", { requests: requestsText, tokens: tokensText });
+
+    return (
+      <Pressable
+        key={source}
+        accessibilityRole="tab"
+        accessibilityLabel={label}
+        accessibilityValue={{ text: valueText }}
+        aria-selected={isSelected}
+        onFocus={(event) => setFocusedSource(isFocusVisible(event) ? source : undefined)}
+        onBlur={() => setFocusedSource((prev) => prev === source ? undefined : prev)}
+        onHoverIn={() => setHoveredSource(source)}
+        onHoverOut={() => setHoveredSource((prev) => prev === source ? undefined : prev)}
+        onPress={() => onSelect(source)}
+        style={({ pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          minHeight: compact ? 58 : 54,
+          justifyContent: "center",
+          gap: compact ? 3 : 4,
+          paddingHorizontal: compact ? 8 : 12,
+          paddingTop: compact ? 7 : 8,
+          paddingBottom: compact ? 9 : 10,
+          borderRadius: footerRadius,
+          borderWidth: 1,
+          borderColor: isFocused ? colors.accent : colors.border,
+          backgroundColor: pressed ? colors.surface2 : isSelected || isHovered ? colors.surface1 : colors.surface0,
+          overflow: "hidden",
+        })}
+      >
+        <Text
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.78}
+          style={{
+            color: isSelected ? colors.accent : colors.foregroundMuted,
+            fontSize: compact ? 11 : 12,
+            fontWeight: isSelected ? "600" : "500",
+          }}
+        >
+          {label}
+        </Text>
+        {compact ? (
+          <View style={{ gap: 1, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.72}
+              style={[numericTextStyle, {
+                color: isSelected ? colors.accent : colors.foreground,
+                fontSize: 13,
+                fontWeight: "700",
+              }]}
+            >
+              {requestsText}
+            </Text>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.72}
+              style={[numericTextStyle, {
+                color: colors.foregroundMuted,
+                fontSize: 11,
+                fontWeight: "500",
+              }]}
+            >
+              {tokensText}
+            </Text>
+          </View>
+        ) : (
+          <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", columnGap: 8, rowGap: 2, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              style={[numericTextStyle, {
+                color: isSelected ? colors.accent : colors.foreground,
+                fontSize: 14,
+                fontWeight: "700",
+              }]}
+            >
+              {requestsText}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[numericTextStyle, {
+                color: colors.foregroundMuted,
+                fontSize: 12,
+                fontWeight: "500",
+              }]}
+            >
+              {tokensText}
+            </Text>
+          </View>
+        )}
+        {isSelected ? (
+          <View
+            pointerEvents="none"
+            aria-hidden
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 2,
+              backgroundColor: colors.accent,
+            }}
+          />
+        ) : null}
+      </Pressable>
+    );
+  };
+
+  const rows: readonly (readonly HistorySource[])[] = compact && visible.length === 4
+    ? [visible.slice(0, 2), visible.slice(2, 4)]
+    : [visible];
+
+  return (
+    <View
+      accessibilityRole="tablist"
+      accessibilityLabel={t("sourceFilter")}
+      style={{
+        paddingHorizontal: compact ? 10 : 14,
+        paddingVertical: compact ? 8 : 10,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+        backgroundColor: colors.surface0,
+        borderTopLeftRadius: compact ? 0 : toolbarRadius - 1,
+        borderTopRightRadius: compact ? 0 : toolbarRadius - 1,
+        gap: compact ? 6 : 8,
+      }}
+    >
+      {rows.map((row, rowIndex) => (
+        <View key={rowIndex} style={{ flexDirection: "row", gap: compact ? 6 : 8 }}>
+          {row.map(renderCard)}
+        </View>
+      ))}
+    </View>
+  );
+});
 
 const TableHeading = memo(function TableHeading({ theme }: { theme: HistoryTheme }) {
   const { t } = useTranslation(historyMessages);
@@ -112,11 +280,14 @@ const RequestRow = memo(function RequestRow({ row, theme, compact, formatters, o
   const { t } = useTranslation(historyMessages);
   const colors = theme.colors;
   const [expanded, setExpanded] = useState(false);
-  const status = row.status ? String(row.status) : row.outcome === "completed" ? "—" : t(row.outcome);
-  const statusColor = row.outcome === "failed" ? colors.statusDanger
-    : row.outcome === "completed" && row.status && row.status < 400 ? colors.statusSuccess : colors.foregroundMuted;
+  const rowStatus = resolveRowStatus(row, colors, {
+    succeeded: t("succeeded"),
+    failed: t("failed"),
+    canceled: t("canceled"),
+  });
   const date = new Date(row.time);
-  const formatTime = (ms: number | undefined) => formatTiming(ms, t("milliseconds"), t("seconds"));
+  const isLocalTiming = row.source === "local";
+  const formatTime = (ms: number | undefined) => formatTiming(ms, t("milliseconds"), t("seconds"), isLocalTiming);
   const formatTokens = (value: number | undefined) => value === undefined ? "—" : formatters.tokenCompact.format(value);
   const credits = row.credits === undefined ? undefined : `${formatters.count.format(row.credits)} ${t("credits")}`;
   const readCost = row.costUsd === undefined ? credits : formatCost(row.costUsd);
@@ -134,30 +305,45 @@ const RequestRow = memo(function RequestRow({ row, theme, compact, formatters, o
   const protocolLabel = protocol
     ? `${protocol.client ? `${protocol.client} → ` : ""}${protocol.upstream}${protocol.websocket ? " WS" : ""}`
     : undefined;
+  const sourceLabels = { localSession: t("localSession"), reportedBadge: t("reportedBadge") };
+  const providerDisplay = resolveRowProvider(row, sourceLabels);
+  const accessLabel = row.access ? t(row.access) : undefined;
+  const hasProviderMeta = Boolean(providerDisplay.sourceBadge || accessLabel || protocolLabel);
   const provider = (
     <View style={{ gap: 2, minWidth: 0 }}>
-      <Text selectable numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{row.provider || "—"}</Text>
+      <Text selectable numberOfLines={1} style={{
+        color: providerDisplay.mutedTitle ? colors.foregroundMuted : colors.foreground,
+        fontSize: 13, fontWeight: "600",
+      }}>
+        {providerDisplay.title}
+      </Text>
       {row.account ? <Text selectable numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{row.account}</Text> : null}
-      {row.access || protocolLabel ? (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
-          {row.access ? <Text style={{ fontWeight: "600" }}>{t(row.access)}</Text> : null}
-          {row.access && protocolLabel ? "  " : null}
+      {hasProviderMeta ? (
+        <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+          {providerDisplay.sourceBadge ? <Text style={{ fontWeight: "600" }}>{providerDisplay.sourceBadge}</Text> : null}
+          {providerDisplay.sourceBadge && (accessLabel || protocolLabel) ? "  " : null}
+          {accessLabel ? <Text style={{ fontWeight: "600" }}>{accessLabel}</Text> : null}
+          {accessLabel && protocolLabel ? "  " : null}
           {protocolLabel}
         </Text>
       ) : null}
     </View>
   );
   const statusText = (
-    <Text aria-label={row.status ? `HTTP ${row.status}${row.outcome === "completed" ? "" : `, ${t(row.outcome)}`}` : status}
+    <Text aria-label={rowStatus.accessibilityLabel}
       numberOfLines={1}
-      style={[numericTextStyle, { color: statusColor, fontSize: 12, textAlign: "right" }]}>
-      {status}
+      style={[numericTextStyle, { color: rowStatus.color, fontSize: 12, textAlign: "right" }]}>
+      {rowStatus.text}
     </Text>
   );
   function metric(column: MetricColumn) {
     const { reading: [value, unit], color, hint } = readings[column];
     const performance = column === "ttft" || column === "duration" || column === "speed";
-    const accessibilityLabel = value.startsWith("≥") ? `${t("metricHint")} ${value.slice(1)} ${unit}` : hint;
+    const accessibilityLabel = value.startsWith("≥")
+      ? `${t("metricHint")} ${value.slice(1)} ${unit ?? ""}`.trim()
+      : value.startsWith("≈")
+        ? t("estimatedTiming", { value: value.slice(1), unit: unit ?? "" }).trim()
+        : hint;
     return (
       <View key={column} style={compact ? { flex: 1, minWidth: 0, gap: 2 } : { alignItems: "flex-end" }}>
         {compact ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t(column)}</Text> : null}
@@ -199,8 +385,7 @@ const RequestRow = memo(function RequestRow({ row, theme, compact, formatters, o
     );
   }
   const meta = { color: colors.foregroundMuted, fontSize: 12 };
-  const agentAndProvider = row.agent && row.provider && row.agent !== row.provider
-    ? `${row.agent} / ${row.provider}` : row.agent || row.provider;
+  const agentAndProvider = formatCompactAgentProvider(row, sourceLabels);
   return (
     <View style={{ paddingTop: 11, paddingBottom: 3, paddingHorizontal: tableGutter, gap: 5, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
@@ -411,7 +596,7 @@ function HistoryPagination({
 }
 
 export function HistoryRequestsView({
-  theme, compact, compactRows, platform, formatters, route, page, exactResponse,
+  theme, compact, compactRows, platform, formatters, requestSource, selectSource, route, page, exactResponse,
   isFetching, total, offset, limit, filterKey, usageMetric, setUsageMetric,
   usageExpanded, setUsageExpanded, sizeOpen, setSizeOpen, changeSize, go,
   openSession, backToCompare, clearRouteFilter, refresh, refreshTrendFromExpired,
@@ -421,6 +606,8 @@ export function HistoryRequestsView({
   compactRows: boolean;
   platform: PluginScreenProps["layout"]["platform"];
   formatters: LocaleFormatters;
+  requestSource: HistorySource;
+  selectSource: (source: HistorySource) => void;
   route?: RouteFilter;
   page?: Extract<HistoryOutput, { state: "ready" }>;
   exactResponse?: HistoryOutput;
@@ -465,19 +652,38 @@ export function HistoryRequestsView({
     <RequestRow row={item} theme={theme} compact={compactRows} formatters={formatters} openSession={openSession} />
   ), [theme, compactRows, formatters, openSession]);
   const renderSectionHeader = useCallback(() => <TableHeading theme={theme} />, [theme]);
+  const showSources = !route && visibleHistorySources(page?.sources, requestSource).length > 0;
+  const showOverview = !route && Boolean(page?.overview);
   const listHeader = useMemo(() => (
-    !route && page?.overview ? (
-      <UsageOverview
-        data={page.overview}
-        theme={theme}
-        compact={compact}
-        metric={usageMetric}
-        setMetric={setUsageMetric}
-        expanded={usageExpanded}
-        setExpanded={setUsageExpanded}
-      />
+    showSources || showOverview ? (
+      <View>
+        {showSources && page?.sources ? (
+          <SourceFilterBar
+            sources={page.sources}
+            selected={requestSource}
+            onSelect={selectSource}
+            theme={theme}
+            compact={compact}
+            formatters={formatters}
+          />
+        ) : null}
+        {showOverview && page?.overview ? (
+          <UsageOverview
+            data={page.overview}
+            theme={theme}
+            compact={compact}
+            metric={usageMetric}
+            setMetric={setUsageMetric}
+            expanded={usageExpanded}
+            setExpanded={setUsageExpanded}
+          />
+        ) : null}
+      </View>
     ) : undefined
-  ), [route, page?.overview, theme, compact, usageMetric, setUsageMetric, usageExpanded, setUsageExpanded]);
+  ), [
+    showSources, showOverview, page?.sources, page?.overview, requestSource, selectSource,
+    theme, compact, formatters, usageMetric, setUsageMetric, usageExpanded, setUsageExpanded,
+  ]);
 
   return (
     <>
@@ -523,7 +729,7 @@ export function HistoryRequestsView({
               initialNumToRender={20}
               maxToRenderPerBatch={15}
               windowSize={7}
-              ListEmptyComponent={<Text style={{ color: colors.foregroundMuted, padding: tableGutter }}>{t("empty")}</Text>}
+              ListEmptyComponent={<Text style={{ color: colors.foregroundMuted, padding: tableGutter }}>{t(emptyMessageKey(requestSource, Boolean(route)))}</Text>}
             />
           </View>
         ) : (

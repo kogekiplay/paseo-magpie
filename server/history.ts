@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { historyAccessTypes, historyPageSizes, type HistoryInput, type HistoryOutput, type HistoryRow, type UsageOverviewData } from "../shared/history.ts";
+import {
+  historyAccessTypes, historyPageSizes, type HistoryInput, type HistoryOutput, type HistoryRow,
+  type HistoryRowSource, type HistorySource, type HistorySourceBreakdown, type UsageOverviewData,
+} from "../shared/history.ts";
 import { readConfig, type MagpieConfig } from "./config.ts";
 import { safeDisplayText } from "./redact.ts";
 import { abortable, combineSignals, readBoundedJson, throwIfAborted, timeoutSignal } from "./budget.ts";
@@ -14,10 +17,20 @@ const maxHistoryPageBytes = 4 * 1024 * 1024;
 const directoryBudgetMs = 1_500;
 const directoryPageLimit = 50;
 const directoryCacheMs = 8_000;
-const usageTotals = z.object({
+const totalsFields = z.object({
   calls: count, input: count, output: count, cache_read: count, cache_write: count,
   cache_unknown: count.default(0), cost: z.number().nonnegative(), unpriced: count.default(0),
-}).refine(({ input, output, cache_read, cache_write }) => Number.isSafeInteger(input + output + cache_read + cache_write));
+});
+function safeTokenCount({ input, output, cache_read, cache_write }: z.infer<typeof totalsFields>) {
+  return Number.isSafeInteger(input + output + cache_read + cache_write);
+}
+const usageTotals = totalsFields.refine(safeTokenCount);
+// Source blocks can omit zero fields. Distinguish a missing block from an invalid one.
+const sourceTotals = totalsFields.extend({
+  input: count.default(0), output: count.default(0), cache_read: count.default(0), cache_write: count.default(0),
+  cost: totalsFields.shape.cost.default(0),
+}).refine(safeTokenCount).optional().nullable().catch(null);
+const usageBySource = z.object({ through: sourceTotals, direct: sourceTotals, reported: sourceTotals });
 const gatewayPoint = z.object({ time: z.iso.datetime({ offset: true }) });
 const usageSeries = z.object({
   bucket: z.enum(["hour", "day"]),
@@ -35,9 +48,13 @@ const usageRow = z.object({
   source: z.string().optional(),
   provider: z.string().optional(),
   providerName: z.string().optional(),
+  model: optionalText,
   served: optionalText,
   req: optionalText,
   providerAccount: optionalText,
+  signed_in: z.object({ id: z.string(), name: optionalText }).optional().catch(undefined),
+  session_provider: optionalText,
+  session_account: optionalText,
   host: optionalText,
   access: z.enum(historyAccessTypes).optional().catch(undefined),
   ep: optionalText,
@@ -66,7 +83,7 @@ const usageRow = z.object({
 });
 
 type UsageRow = z.infer<typeof usageRow>;
-type UsagePage = z.infer<typeof usagePage> & { overview?: UsageOverviewData };
+type UsagePage = z.infer<typeof usagePage> & { overview?: UsageOverviewData; sources?: HistorySourceBreakdown };
 export type HistoryRecord = { row: HistoryRow; sessionKey?: string };
 type HistorySession = NonNullable<HistoryRow["session"]>;
 type SessionIdentity = { provider: string; sessionId: string | null };
@@ -121,7 +138,8 @@ function safeLabel(value: string | undefined, secret?: string) {
 function displayAccount(row: UsageRow, names: ReadonlyMap<string, string | undefined>, secret?: string) {
   const host = row.host ?? "";
   const separator = host.lastIndexOf(" as ");
-  const id = (row.providerAccount || (separator >= 0 ? host.slice(separator + 4) : "")).trim();
+  const account = row.source === "log" ? row.session_account : row.providerAccount || (separator >= 0 ? host.slice(separator + 4) : "");
+  const id = account?.trim();
   if (!id) return;
   const name = names.get(id)?.trim();
   if (name && name.toLowerCase() !== id.toLowerCase() && !name.includes("@")) return safeLabel(name, secret) || undefined;
@@ -161,9 +179,14 @@ function sessionKey(provider: string, id: string) {
   return key.length <= 640 ? key : `sha256:${createHash("sha256").update(key).digest("hex")}`;
 }
 
+const sessionProviders = new Map([["agy", "antigravity"], ["claude-desktop", "claude"]]);
+const agentNames = new Map([
+  ["codex", "Codex"], ["claude", "Claude Code"], ["agy", "Antigravity CLI"], ["opencode", "OpenCode"],
+]);
+
 function requestSessionKey(row: UsageRow) {
   const id = row.native_session || row.session;
-  return row.agent && id ? sessionKey(row.agent, id) : undefined;
+  return row.agent && id ? sessionKey(sessionProviders.get(row.agent) ?? row.agent, id) : undefined;
 }
 
 async function findHistorySessions(list: SessionDirectory, signal: AbortSignal) {
@@ -246,12 +269,26 @@ export const historyRows: HistoryRows = (records, secret, list, options) => {
   return createHistorySessions().rows(records, secret, list, options);
 };
 
-export function gatewayRequests(values: unknown[]) {
+function matchesSource(row: unknown, source: HistorySource) {
+  const value = row && typeof row === "object" && "source" in row ? row.source : undefined;
+  switch (source) {
+    case "all": return true;
+    case "through": return !value;
+    case "direct": return value === "log";
+    case "reported": return value === "reported";
+  }
+}
+
+export function requestsForSource(values: unknown[], source: HistorySource = "through") {
   return values.flatMap((value): UsageRow[] => {
     const decoded = usageRow.safeParse(value);
     // Keep this guard even when an older gateway ignores a query filter.
-    return decoded.success && !decoded.data.source ? [decoded.data] : [];
+    return decoded.success && matchesSource(decoded.data, source) ? [decoded.data] : [];
   });
+}
+
+export function gatewayRequests(values: unknown[]) {
+  return requestsForSource(values, "through");
 }
 
 export function historyAccountNames(accounts: UsagePage["accounts"]) {
@@ -263,22 +300,25 @@ export function projectHistoryRequest(row: UsageRow, accountNames: ReadonlyMap<s
   if (!Number.isSafeInteger(time) || time <= 0) return;
   const outcome = row.canceled ? "canceled" : row.err || (row.status ?? 0) >= 400 ? "failed" : "completed";
   const speed = outcome === "completed" ? measureSpeed(row) : undefined;
-  const agentLabel = safeLabel(row.agentName, secret)
-    || (row.agent === "codex" ? "Codex" : row.agent === "claude" ? "Claude Code" : safeLabel(row.agent, secret));
+  const rowSource: HistoryRowSource = row.source === "log" ? "local" : row.source === "reported" ? "reported" : "gateway";
+  const local = rowSource === "local";
+  const provider = local ? row.signed_in?.name || row.session_provider : row.providerName || row.provider;
+  const agentLabel = safeLabel(row.agentName, secret) || safeLabel(agentNames.get(row.agent) ?? row.agent, secret);
   const account = displayAccount(row, accountNames, secret);
-  const protocol = displayProtocol(row);
+  const protocol = local ? undefined : displayProtocol(row);
   const cacheHit = cacheHitOf(row);
   const requestedModel = safeLabel(row.req, secret);
   return {
     sessionKey: requestSessionKey(row),
     row: {
       time,
+      source: rowSource,
       agent: agentLabel,
-      provider: safeLabel(row.providerName || row.provider, secret),
-      model: safeLabel(row.served, secret),
+      provider: safeLabel(provider, secret),
+      model: safeLabel(row.served || row.model, secret),
       ...(requestedModel ? { requestedModel } : {}),
       ...(account ? { account } : {}),
-      ...(row.access ? { access: row.access } : {}),
+      ...(!local && row.access ? { access: row.access } : {}),
       ...(protocol ? { protocol } : {}),
       ...(row.in !== undefined ? { inputTokens: row.in } : {}),
       ...(row.out !== undefined ? { outputTokens: row.out } : {}),
@@ -304,23 +344,42 @@ function projectTotals(totals: z.infer<typeof usageTotals>) {
   };
 }
 
-function decodeUsagePage(body: unknown, includeOverview = true): UsagePage | undefined {
+function projectSources(blocks: z.infer<typeof usageBySource>): HistorySourceBreakdown | undefined {
+  if (!blocks.through || !blocks.direct || blocks.reported === null) return;
+  function summary({ calls, input, output, cache_read, cache_write }: z.infer<typeof usageTotals>) {
+    return { requests: calls, tokens: input + output + cache_read + cache_write };
+  }
+  const through = summary(blocks.through);
+  const direct = summary(blocks.direct);
+  const reported = blocks.reported ? summary(blocks.reported) : { requests: 0, tokens: 0 };
+  const requests = through.requests + direct.requests + reported.requests;
+  const tokens = through.tokens + direct.tokens + reported.tokens;
+  if (Number.isSafeInteger(requests) && Number.isSafeInteger(tokens)) {
+    return { all: { requests, tokens }, through, direct, reported };
+  }
+}
+
+function decodeUsagePage(body: unknown, source: HistorySource, includeOverview = true): UsagePage | undefined {
   const parsed = usagePage.safeParse(body);
   if (!parsed.success) return;
-  const page = parsed.data;
+  const page: UsagePage = parsed.data;
   if (!includeOverview) return page;
+  // These counts cover the entire period, even when the rows and chart are filtered.
+  const blocks = usageBySource.parse(body);
+  const sources = projectSources(blocks);
+  if (sources) page.sources = sources;
   const totals = usageTotals.safeParse(body);
   if (!totals.success) return page;
-  const through = (body as { through?: unknown }).through;
-  const gateway = usageTotals.safeParse(through);
-  // Older gateways can ignore `via=through`. A summary with broader scope
-  // must not be associated with a gateway-only request list.
-  if (gateway.success && Object.keys(totals.data).some((key) => {
-    const field = key as keyof typeof totals.data;
-    const delta = Math.abs(totals.data[field] - gateway.data[field]);
-    return delta > (field === "cost" ? 1e-6 : 0);
-  })) return page;
-  if (page.rows.some((row) => !!(row && typeof row === "object" && "source" in row && row.source))) return page;
+  if (source !== "all") {
+    // Older gateways can ignore `via`. Never attach broader totals to a filtered list.
+    const selected = blocks[source];
+    if (selected && Object.keys(totals.data).some((key) => {
+      const field = key as keyof typeof totals.data;
+      const delta = Math.abs(totals.data[field] - selected[field]);
+      return delta > (field === "cost" ? 1e-6 : 0);
+    })) return page;
+    if (page.rows.some((row) => !matchesSource(row, source))) return page;
+  }
   const chart = usageSeries.safeParse(body);
   const now = Date.now();
   const series = chart.success ? chart.data.series.filter(({ time }) => Date.parse(time) <= now + 60_000)
@@ -329,25 +388,30 @@ function decodeUsagePage(body: unknown, includeOverview = true): UsagePage | und
 }
 
 async function projectHistoryPage(
-  page: UsagePage, secret?: string, list?: SessionDirectory, rowsFor = historyRows, options?: RowsOptions,
+  page: UsagePage, source: HistorySource, secret?: string, list?: SessionDirectory, rowsFor = historyRows, options?: RowsOptions,
 ): Promise<HistoryOutput> {
-  const { rows, offset, total, accounts, overview } = page;
+  const { rows, offset, total, accounts, overview, sources } = page;
   if (rows.length > Math.max(...historyPageSizes)) return { state: "unavailable" };
   const names = historyAccountNames(accounts);
-  const records = gatewayRequests(rows).flatMap((row) => projectHistoryRequest(row, names, secret) ?? []);
-  return { state: "ready", rows: await rowsFor(records, secret, list, options), offset, total, ...(overview ? { overview } : {}) };
+  const records = requestsForSource(rows, source).flatMap((row) => projectHistoryRequest(row, names, secret) ?? []);
+  return {
+    state: "ready", rows: await rowsFor(records, secret, list, options), offset, total,
+    ...(overview ? { overview } : {}), ...(sources ? { sources } : {}),
+  };
 }
 
-export async function projectHistory(body: unknown, secret?: string, list?: SessionDirectory): Promise<HistoryOutput> {
-  const page = decodeUsagePage(body);
-  return page ? projectHistoryPage(page, secret, list) : { state: "unavailable" };
+export async function projectHistory(
+  body: unknown, secret?: string, list?: SessionDirectory, source: HistorySource = "all",
+): Promise<HistoryOutput> {
+  const page = decodeUsagePage(body, source);
+  return page ? projectHistoryPage(page, source, secret, list) : { state: "unavailable" };
 }
 
 type GatewayPage = ({ state: "ready" } & UsagePage) | Exclude<HistoryOutput, { state: "ready" | "expired" }>;
 
 export async function readGatewayHistoryPage(
   config: MagpieConfig, period: HistoryInput["period"], offset: number, limit: number,
-  request: typeof fetch, options: { signal?: AbortSignal; overview?: boolean } = {},
+  request: typeof fetch, options: { signal?: AbortSignal; overview?: boolean; source?: HistorySource } = {},
 ): Promise<GatewayPage> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -355,7 +419,10 @@ export async function readGatewayHistoryPage(
   try {
     throwIfAborted(signal);
     const url = new URL("v1/magpie/usage/requests", config.url);
-    url.search = new URLSearchParams({ period, via: "through", offset: String(offset), limit: String(limit) }).toString();
+    const source = options.source ?? "all";
+    url.search = new URLSearchParams({
+      period, ...(source === "all" ? {} : { via: source }), offset: String(offset), limit: String(limit),
+    }).toString();
     const response = await abortable(request(url, {
       headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
       redirect: "error",
@@ -365,7 +432,7 @@ export async function readGatewayHistoryPage(
     if (response.status === 401 || response.status === 403) return { state: "forbidden" };
     if (response.status === 404 || response.status === 405) return { state: "unsupported" };
     if (!response.ok) return { state: "unavailable" };
-    const page = decodeUsagePage(await readBoundedJson(response, maxHistoryPageBytes, signal), options.overview);
+    const page = decodeUsagePage(await readBoundedJson(response, maxHistoryPageBytes, signal), source, options.overview);
     return page ? { state: "ready", ...page } : { state: "unavailable" };
   } catch {
     return { state: "unavailable" };
@@ -381,7 +448,7 @@ export function createHistoryReader(
 ) {
   const lifetime = options.lifetime ?? new AbortController().signal;
   const unavailable = { state: "unavailable" } as const;
-  return async ({ period, offset, limit = historyPageSizes[0], refresh }: HistoryInput, list?: SessionDirectory): Promise<HistoryOutput> => {
+  return async ({ period, offset, limit = historyPageSizes[0], source = "all", refresh }: HistoryInput, list?: SessionDirectory): Promise<HistoryOutput> => {
     try {
       throwIfAborted(lifetime);
       const config = await abortable(loadConfig(), lifetime);
@@ -390,12 +457,12 @@ export function createHistoryReader(
       const current = () => !signal.aborted && (config.generation === undefined || !currentGeneration
         || config.generation === currentGeneration());
       if (!current()) return unavailable;
-      const page = await readGatewayHistoryPage(config, period, offset, limit, request, { signal });
+      const page = await readGatewayHistoryPage(config, period, offset, limit, request, { signal, source });
       if (!current()) return unavailable;
       if (page.state !== "ready") return page;
       const validOffset = page.offset === offset || (offset > page.total && page.offset === page.total && page.rows.length === 0);
       if (!validOffset || page.rows.length > limit) return unavailable;
-      const result = await abortable(projectHistoryPage(page, config.apiKey, list, rowsFor, { refresh, signal }), signal);
+      const result = await abortable(projectHistoryPage(page, source, config.apiKey, list, rowsFor, { refresh, signal }), signal);
       return current() ? result : unavailable;
     } catch {
       return unavailable;

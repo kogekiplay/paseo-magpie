@@ -166,7 +166,7 @@ async function scan(
     const timeoutMs = Math.min(config.timeoutMs, deadline - Date.now());
     if (pageNumber >= maxScanPages || signal.aborted || timeoutMs <= 0) return { state: "unavailable" };
     const page = await readGatewayHistoryPage({ ...config, timeoutMs }, period, offset, gatewayHistoryPageSize, request,
-      { signal, overview: false });
+      { signal, overview: false, source: "through" });
     if (signal.aborted || Date.now() >= deadline) return { state: "unavailable" };
     if (page.state !== "ready") return page;
     if (page.offset !== offset) return;

@@ -1,6 +1,6 @@
 {
   "name": "paseo-magpie",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "description": "Track Magpie quotas, request costs and tokens, actual routes, and provider performance in Paseo.",
   "type": "module",
   "license": "MIT",

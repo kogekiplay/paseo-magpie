@@ -23,6 +23,7 @@ test("compares actual routes and drills down into the same rows without using sp
     { ...base, ttft_ms: 18000, ms: 21000, canceled: true },
     { ...base, ttft_ms: 200, ms: 700, handed_on: true },
     { ...base, ttft_ms: 500, ms: 1500, source: "log" },
+    { ...base, ttft_ms: 250, ms: 1000, source: "reported" },
     { ...base, provider: "vendor-b", providerName: "Vendor B", ttft_ms: 6000, ms: 7000, agent: "claude" },
     { ...base, provider: "vendor-c", providerName: "Vendor B" },
     { ...base, served: "different-model", ttft_ms: 300, ms: 1800 },
@@ -55,6 +56,7 @@ test("compares actual routes and drills down into the same rows without using sp
   })));
   assert.equal(page.state, "ready");
   assert.equal(page.total, a.requests);
+  assert.ok(page.rows.every((row) => row.source === "gateway"));
   assert.deepEqual(page.rows.map((row) => row.outcome), ["completed", "completed", "completed", "failed", "canceled"]);
   assert.deepEqual(page.rows[0].session, { agentId: "paseo-id", title: "Renamed in Paseo" });
   assert.equal(page.rows[2].speed?.lowerBound, true);
@@ -70,6 +72,7 @@ test("continues at the last row when new requests shift offsets and refreshes on
   const offsets: number[] = [];
   const service = createHistoryComparison(async () => config, async (input) => {
     const query = new URL(String(input)).searchParams;
+    assert.equal(query.get("via"), "through");
     const offset = Number(query.get("offset"));
     offsets.push(offset);
     calls++;

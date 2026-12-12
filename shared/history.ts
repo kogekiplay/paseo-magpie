@@ -2,6 +2,10 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const historyPeriods = ["today", "7d", "30d"] as const;
+export const historySources = ["all", "through", "direct", "reported"] as const;
+export type HistorySource = (typeof historySources)[number];
+export const historyRowSources = ["gateway", "local", "reported"] as const;
+export type HistoryRowSource = (typeof historyRowSources)[number];
 export const historyPageSizes = [30, 50, 100] as const;
 export const historyProtocols = ["Anthropic", "Responses", "Chat", "Gemini"] as const;
 export const historyAccessTypes = ["subscription", "api"] as const;
@@ -13,6 +17,7 @@ const historyError = z.object({ state: z.enum(["forbidden", "unsupported", "unav
 
 export const historyInput = z.object({
   period: z.enum(historyPeriods),
+  source: z.enum(historySources).optional(),
   offset: z.number().int().nonnegative().safe(),
   limit: z.literal(historyPageSizes).optional(),
   route: comparisonId.optional(),
@@ -23,6 +28,7 @@ export const historyInput = z.object({
 
 const historyRow = z.object({
   time: z.number().int().positive().safe(),
+  source: z.enum(historyRowSources).optional(),
   agent: z.string(),
   provider: z.string(),
   model: z.string(),
@@ -65,6 +71,17 @@ const usageOverview = z.object({
   series: z.array(usageTotals.extend({ time: z.iso.datetime({ offset: true }) })).max(32),
 });
 
+const sourceSummary = z.object({
+  requests: count,
+  tokens: count,
+});
+const historySourceBreakdown = z.object({
+  all: sourceSummary,
+  through: sourceSummary,
+  direct: sourceSummary,
+  reported: sourceSummary,
+});
+
 export const historyOutput = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("ready"),
@@ -72,6 +89,7 @@ export const historyOutput = z.discriminatedUnion("state", [
     offset: z.number().int().nonnegative().safe(),
     total: z.number().int().nonnegative().safe(),
     overview: usageOverview.optional(),
+    sources: historySourceBreakdown.optional(),
   }),
   historyError,
   z.object({ state: z.literal("expired") }),
@@ -131,6 +149,7 @@ export const getTrend = defineRpc({ name: "history.trend", input: trendInput, ou
 export type HistoryInput = z.infer<typeof historyInput>;
 export type HistoryOutput = z.infer<typeof historyOutput>;
 export type HistoryRow = z.infer<typeof historyRow>;
+export type HistorySourceBreakdown = z.infer<typeof historySourceBreakdown>;
 export type HistoryPageSize = (typeof historyPageSizes)[number];
 export type UsageOverviewData = z.infer<typeof usageOverview>;
 export type ComparisonInput = z.infer<typeof comparisonInput>;
