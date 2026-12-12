@@ -250,6 +250,64 @@ test("links local Antigravity CLI and Claude Desktop sessions by provider alias 
   assert.equal(JSON.stringify(result).includes(session), false);
 });
 
+test("links plugin sessions by native and wrapped IDs within each provider", async () => {
+  const session = "8a4008c8-e2ed-4b10-bdd2-ddc80d121817";
+  const envelope = { version: 1, data: { sessionId: session } };
+  const wrapped = `plugin:${JSON.stringify(envelope)}`;
+  const local = { t: base.t, source: "log", agent: "agy", session };
+  const identity = { provider: "antigravity", sessionId: wrapped };
+  const result = await projectHistory({ offset: 0, total: 3, rows: [
+    local, { ...local, session: wrapped }, { ...local, agent: "hermes" },
+  ] }, undefined, async () => ({
+    entries: [
+      { agent: { id: "ag", title: "Antigravity", runtimeInfo: identity,
+        persistence: { ...identity, metadata: { pluginProviderPersistence: envelope } } } },
+      { agent: { id: "hm", title: "Hermes", runtimeInfo: { provider: "hermes", sessionId: wrapped }, persistence: null } },
+    ],
+    pageInfo: { nextCursor: null },
+  }));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.rows.map((row) => row.session?.agentId), ["ag", "ag", "hm"]);
+  assert.equal(JSON.stringify(result).includes(session), false);
+});
+
+test("links metadata-only plugin sessions and rejects native IDs shared by different agents", async () => {
+  const local = { t: base.t, source: "log", agent: "agy" };
+  const provider = "antigravity";
+  const entry = (id: string, sessionId: string) => {
+    const envelope = { version: 1, data: { sessionId, label: id } };
+    const identity = { provider, sessionId: `plugin:${JSON.stringify(envelope)}` };
+    return { agent: { id, title: id, runtimeInfo: identity, persistence: identity } };
+  };
+  const result = await projectHistory({ offset: 0, total: 3, rows: [
+    { ...local, session: "metadata" }, { ...local, session: "shared" }, { ...local, session: "wrapped" },
+  ] }, undefined, async () => ({
+    entries: [
+      { agent: { id: "only", title: "Metadata", persistence: {
+        provider, sessionId: null, metadata: { pluginProviderPersistence: { version: 1, data: { sessionId: "metadata" } } },
+      } } },
+      entry("first", "shared"), entry("second", "shared"), entry("wire", "wrapped"),
+    ],
+    pageInfo: { nextCursor: null },
+  }));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.rows.map((row) => row.session?.agentId), ["only", undefined, "wire"]);
+});
+
+test("skips malformed and oversized plugin envelopes without losing other session links", async () => {
+  const oversized = 'plugin:{"version":1,"data":{"sessionId":"oversized"}}'.padEnd(4_097);
+  const valid = 'plugin:{"version":1,"data":{"sessionId":"valid"}}'.padEnd(4_096);
+  const rows = ["oversized", "valid", oversized].map((session) => ({ t: base.t, source: "log", agent: "agy", session }));
+  const result = await projectHistory({ offset: 0, total: rows.length, rows }, undefined, async () => ({
+    entries: ["plugin:{invalid", oversized, valid].map((sessionId, i) => ({
+      agent: { id: String(i), title: null, persistence: { provider: "antigravity", sessionId } },
+    })),
+    pageInfo: { nextCursor: null },
+  }));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.rows.map((row) => row.session?.agentId), [undefined, "2", "1"]);
+});
+
 test("links only unique native sessions on the selected host and reads their current Paseo titles", async () => {
   const body = { offset: 0, total: 7, rows: [
     { ...base, native_session: "native", session: "override", title: "Codex original title" },

@@ -17,6 +17,7 @@ const maxHistoryPageBytes = 4 * 1024 * 1024;
 const directoryBudgetMs = 1_500;
 const directoryPageLimit = 50;
 const directoryCacheMs = 8_000;
+const pluginPrefix = "plugin:";
 const totalsFields = z.object({
   calls: count, input: count, output: count, cache_read: count, cache_write: count,
   cache_unknown: count.default(0), cost: z.number().nonnegative(), unpriced: count.default(0),
@@ -87,6 +88,7 @@ type UsagePage = z.infer<typeof usagePage> & { overview?: UsageOverviewData; sou
 export type HistoryRecord = { row: HistoryRow; sessionKey?: string };
 type HistorySession = NonNullable<HistoryRow["session"]>;
 type SessionIdentity = { provider: string; sessionId: string | null };
+type SessionPersistence = SessionIdentity & { nativeHandle?: string; metadata?: Record<string, unknown> };
 type SessionDirectory = (options: {
   filter: { includeArchived: true; includeBackground: true };
   sort: [{ key: "created_at"; direction: "asc" }];
@@ -97,7 +99,7 @@ type SessionDirectory = (options: {
     id: string;
     title: string | null;
     runtimeInfo?: SessionIdentity;
-    persistence: (SessionIdentity & { nativeHandle?: string }) | null;
+    persistence: SessionPersistence | null;
   } }[];
   pageInfo: { nextCursor: string | null };
 }>;
@@ -189,6 +191,31 @@ function requestSessionKey(row: UsageRow) {
   return row.agent && id ? sessionKey(sessionProviders.get(row.agent) ?? row.agent, id) : undefined;
 }
 
+function pluginSessionId(envelope: unknown) {
+  if (!envelope || typeof envelope !== "object" || !("data" in envelope)) return;
+  const { data } = envelope;
+  if (!data || typeof data !== "object" || !("sessionId" in data)) return;
+  if (typeof data.sessionId === "string" && data.sessionId.trim()) return data.sessionId;
+}
+
+function sessionIdsOf({ sessionId, nativeHandle, metadata }: SessionPersistence) {
+  const ids = new Set<string>();
+  for (const id of [sessionId, nativeHandle]) {
+    if (typeof id !== "string" || !id) continue;
+    ids.add(id);
+    if (id.length > 4_096 || !id.startsWith(pluginPrefix)) continue;
+    try {
+      const native = pluginSessionId(JSON.parse(id.slice(pluginPrefix.length)));
+      if (native) ids.add(native);
+    } catch {
+      // Keep the opaque handle even if its plugin envelope is malformed.
+    }
+  }
+  const stored = pluginSessionId(metadata?.pluginProviderPersistence);
+  if (stored) ids.add(stored);
+  return ids;
+}
+
 async function findHistorySessions(list: SessionDirectory, signal: AbortSignal) {
   const sessions = new Map<string, HistorySession | undefined>();
   const cursors = new Set<string>();
@@ -205,18 +232,15 @@ async function findHistorySessions(list: SessionDirectory, signal: AbortSignal) 
     }), signal);
     if (entries.length > 200) return;
     for (const { agent } of entries) {
-      const identities = [
-        [agent.runtimeInfo?.provider, agent.runtimeInfo?.sessionId],
-        [agent.persistence?.provider, agent.persistence?.sessionId],
-        [agent.persistence?.provider, agent.persistence?.nativeHandle],
-      ];
-      for (const [provider, id] of identities) {
-        if (!provider || !id) continue;
-        const key = sessionKey(provider, id);
-        const known = sessions.get(key);
-        sessions.set(key, !sessions.has(key) || known?.agentId === agent.id
-          ? { agentId: agent.id, title: agent.title && agent.title.length <= 1_000 ? agent.title : "" }
-          : undefined);
+      for (const identity of [agent.runtimeInfo, agent.persistence]) {
+        if (!identity?.provider) continue;
+        for (const id of sessionIdsOf(identity)) {
+          const key = sessionKey(identity.provider, id);
+          const known = sessions.get(key);
+          sessions.set(key, !sessions.has(key) || known?.agentId === agent.id
+            ? { agentId: agent.id, title: agent.title && agent.title.length <= 1_000 ? agent.title : "" }
+            : undefined);
+        }
       }
     }
     cursor = pageInfo.nextCursor ?? undefined;
